@@ -1,12 +1,10 @@
 """Delta detection engine for tracking schedule changes across scrape cycles."""
 
 from datetime import datetime, timezone
-from typing import Any
 
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
 from boun_scrape.domain.models import (
     Course,
-    CourseSlot,
     compute_course_hash,
     course_slot_to_dict,
     course_to_dict,
@@ -18,6 +16,136 @@ __all__ = [
     "course_slot_to_dict",
     "course_to_dict",
 ]
+
+
+_META_DIFF_FIELDS = (
+    "course_name",
+    "credits",
+    "ects",
+    "delivery_method",
+    "exam_location",
+    "exam_date",
+    "sl",
+    "required_for",
+    "departments",
+    "desc_url",
+)
+
+
+def _diff_modified_course(
+    prev: Course, curr: Course, term: str, timestamp: str
+) -> list[CourseDeltaEvent]:
+    """Produce granular delta events comparing two modified Course snapshots."""
+    prev_dict = course_to_dict(prev)
+    curr_dict = course_to_dict(curr)
+    events: list[CourseDeltaEvent] = []
+
+    if prev.instructor != curr.instructor:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.INSTRUCTOR_CHANGED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={"instructor": prev.instructor},
+                new_value={"instructor": curr.instructor},
+                details=f"Instructor changed from '{prev.instructor}' to '{curr.instructor}'.",
+            )
+        )
+
+    prev_rooms = [s["room"] for s in prev_dict["slots"]]
+    curr_rooms = [s["room"] for s in curr_dict["slots"]]
+    if prev_rooms != curr_rooms:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.ROOM_CHANGED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={"rooms": prev_rooms},
+                new_value={"rooms": curr_rooms},
+                details=f"Rooms changed from {prev_rooms} to {curr_rooms}.",
+            )
+        )
+
+    prev_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in prev_dict["slots"]]
+    curr_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in curr_dict["slots"]]
+    if prev_schedule_slots != curr_schedule_slots:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.SLOTS_CHANGED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={"slots": prev_dict["slots"]},
+                new_value={"slots": curr_dict["slots"]},
+                details="Course session time slots changed.",
+            )
+        )
+
+    if prev.syllabus_url != curr.syllabus_url or prev.syllabus_hash != curr.syllabus_hash:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.SYLLABUS_CHANGED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={"syllabus_url": prev.syllabus_url, "syllabus_hash": prev.syllabus_hash},
+                new_value={"syllabus_url": curr.syllabus_url, "syllabus_hash": curr.syllabus_hash},
+                details=f"Course syllabus updated for {curr.full_code}.",
+            )
+        )
+
+    if prev.description_link_url != curr.description_link_url or prev.catalog_hash != curr.catalog_hash:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.DESCRIPTION_CHANGED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={
+                    "description_link_url": prev.description_link_url,
+                    "catalog_hash": prev.catalog_hash,
+                },
+                new_value={
+                    "description_link_url": curr.description_link_url,
+                    "catalog_hash": curr.catalog_hash,
+                },
+                details=f"Course catalog description updated for {curr.full_code}.",
+            )
+        )
+
+    meta_diff_fields = [f for f in _META_DIFF_FIELDS if prev_dict[f] != curr_dict[f]]
+    if meta_diff_fields or not events:
+        events.append(
+            CourseDeltaEvent(
+                change_type=ChangeType.MODIFIED,
+                term=term,
+                department=curr.department,
+                course_code=curr.course_code,
+                section=curr.section,
+                timestamp=timestamp,
+                old_value={f: prev_dict[f] for f in meta_diff_fields} if meta_diff_fields else prev_dict,
+                new_value={f: curr_dict[f] for f in meta_diff_fields} if meta_diff_fields else curr_dict,
+                details=(
+                    f"Fields changed: {', '.join(meta_diff_fields)}"
+                    if meta_diff_fields
+                    else f"Course {curr.full_code} modified."
+                ),
+            )
+        )
+
+    return events
 
 
 def compute_deltas(
@@ -36,14 +164,9 @@ def compute_deltas(
         previous_courses = [c for c in previous_courses if c.department in dept_set]
         current_courses = [c for c in current_courses if c.department in dept_set]
 
-    prev_map: dict[tuple[str, str, str], Course] = {
-        (c.department, c.course_code, c.section): c for c in previous_courses
-    }
-    curr_map: dict[tuple[str, str, str], Course] = {
-        (c.department, c.course_code, c.section): c for c in current_courses
-    }
+    prev_map = {(c.department, c.course_code, c.section): c for c in previous_courses}
+    curr_map = {(c.department, c.course_code, c.section): c for c in current_courses}
 
-    # 1. Added courses
     for key, curr in curr_map.items():
         if key not in prev_map:
             events.append(
@@ -59,8 +182,9 @@ def compute_deltas(
                     details=f"Course {curr.full_code} was added.",
                 )
             )
+        elif compute_course_hash(prev_map[key]) != compute_course_hash(curr):
+            events.extend(_diff_modified_course(prev_map[key], curr, term, timestamp))
 
-    # 2. Removed courses
     for key, prev in prev_map.items():
         if key not in curr_map:
             events.append(
@@ -74,114 +198,6 @@ def compute_deltas(
                     old_value=course_to_dict(prev),
                     new_value=None,
                     details=f"Course {prev.full_code} was removed.",
-                )
-            )
-
-    # 3. Modified courses
-    for key, curr in curr_map.items():
-        if key not in prev_map:
-            continue
-
-        prev = prev_map[key]
-        if compute_course_hash(prev) == compute_course_hash(curr):
-            continue
-
-        prev_dict = course_to_dict(prev)
-        curr_dict = course_to_dict(curr)
-
-        # Track what changed specifically
-        has_specific_change = False
-
-        # Instructor change
-        if prev.instructor != curr.instructor:
-            has_specific_change = True
-            events.append(
-                CourseDeltaEvent(
-                    change_type=ChangeType.INSTRUCTOR_CHANGED,
-                    term=term,
-                    department=curr.department,
-                    course_code=curr.course_code,
-                    section=curr.section,
-                    timestamp=timestamp,
-                    old_value={"instructor": prev.instructor},
-                    new_value={"instructor": curr.instructor},
-                    details=(
-                        f"Instructor changed from '{prev.instructor}' to '{curr.instructor}'."
-                    ),
-                )
-            )
-
-        # Room change (compare sorted slots, consistent with the hash gating this block,
-        # so unstable HTML row ordering alone never produces a spurious change event)
-        prev_rooms = [s["room"] for s in prev_dict["slots"]]
-        curr_rooms = [s["room"] for s in curr_dict["slots"]]
-        if prev_rooms != curr_rooms:
-            has_specific_change = True
-            events.append(
-                CourseDeltaEvent(
-                    change_type=ChangeType.ROOM_CHANGED,
-                    term=term,
-                    department=curr.department,
-                    course_code=curr.course_code,
-                    section=curr.section,
-                    timestamp=timestamp,
-                    old_value={"rooms": prev_rooms},
-                    new_value={"rooms": curr_rooms},
-                    details=f"Rooms changed from {prev_rooms} to {curr_rooms}.",
-                )
-            )
-
-        # Slots changed (days / hours / count / title)
-        prev_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in prev_dict["slots"]]
-        curr_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in curr_dict["slots"]]
-        if prev_schedule_slots != curr_schedule_slots:
-            has_specific_change = True
-            events.append(
-                CourseDeltaEvent(
-                    change_type=ChangeType.SLOTS_CHANGED,
-                    term=term,
-                    department=curr.department,
-                    course_code=curr.course_code,
-                    section=curr.section,
-                    timestamp=timestamp,
-                    old_value={"slots": prev_dict["slots"]},
-                    new_value={"slots": curr_dict["slots"]},
-                    details="Course session time slots changed.",
-                )
-            )
-
-        # Metadata changes
-        meta_diff_fields: list[str] = []
-        for field in [
-            "course_name",
-            "credits",
-            "ects",
-            "delivery_method",
-            "exam_location",
-            "exam_date",
-            "sl",
-            "required_for",
-            "departments",
-        ]:
-            if prev_dict[field] != curr_dict[field]:
-                meta_diff_fields.append(field)
-
-        if meta_diff_fields or not has_specific_change:
-            events.append(
-                CourseDeltaEvent(
-                    change_type=ChangeType.MODIFIED,
-                    term=term,
-                    department=curr.department,
-                    course_code=curr.course_code,
-                    section=curr.section,
-                    timestamp=timestamp,
-                    old_value={f: prev_dict[f] for f in meta_diff_fields} if meta_diff_fields else prev_dict,
-                    new_value={f: curr_dict[f] for f in meta_diff_fields} if meta_diff_fields else curr_dict,
-                    details=(
-                        f"Fields changed: {', '.join(meta_diff_fields)}"
-                        if meta_diff_fields
-                        else f"Course {curr.full_code} modified."
-                    ),
                 )
             )
 

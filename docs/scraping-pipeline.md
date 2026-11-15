@@ -23,28 +23,27 @@ ScrapeScheduler.execute_scrape_cycle(term)
    scrape_term_pipeline(client, term)
    asyncio.Semaphore(max_concurrency) bounds concurrent department fetches
          |
-         +--> fetch_department_schedule(client, term, dept)  [one per department, concurrently]
+         +--> fetch_department_schedule(client, term, dept)
          |         GET /scripts/sch.asp?donem=<term>&kisaadi=<dept>&bolum=<dept_name>
-         |         -> parse_schedules_from_html()  ->  list[Course] (with nested CourseSlot rows)
+         |         -> parse_schedules_from_html()  ->  list[Course] (with nested CourseSlot rows + desc_url)
          v
-   aggregated list[Course] across all departments
+   enrichment & catalog (scraper/enrichment.py)
+         +--> enrich_courses_with_descriptions_and_syllabi()  (Desc. -> syllabus PDF/text + SSRF/15 MiB cap + ETag/304)
+         +--> crawl_university_catalog()  (EN/TR undergrad & grad catalog on bogazici.edu.tr; O(1) per multi-term run)
+         v
+   quarantine collapse check & compute_deltas(previous_courses, current_courses)
          |
          v
-   compute_deltas(previous_courses, current_courses)   (SHA-256 content hash diff)
+   CourseRepository.persist_scrape_cycle(...)  (single atomic SQLite transaction)
          |
-         v
-   CourseRepository.save_courses_and_slots(term, courses)   (atomic replace, one transaction)
-   CourseRepository.save_deltas(deltas, run_id)
-         |
-         +--> generate_all_exports(term, courses, deltas)   (if export=True: JSON, CSV, SQLite)
-         +--> WebhookDispatcher.dispatch_deltas() / dispatch_run_summary()   (if dispatch_webhooks=True)
+         +--> reload canonical term courses -> generate_all_exports(...)  (json, csv, sqlite, corpus, deltas)
+         +--> WebhookDispatcher.dispatch_deltas() / dispatch_run_summary()
 ```
 
 Entry points that trigger this flow:
-- CLI: `boun-scrape scrape [--term ...] [--no-export] [--no-webhooks]` (one-off), `boun-scrape daemon [--interval N | --cron "expr"]` (repeats the same cycle on a schedule).
-- API: `POST /api/v1/scraper/trigger`.
-
-Nothing runs this automatically. The shipped `docker-compose.yml` backend service only serves the API; the scheduler's background loop is only started by explicitly running `boun-scrape daemon`.
+- API server lifespan (when `SCRAPER_AUTO_RUN=true` / `BOUN_AUTO_RUN=true`, default outside `test`/`testing`).
+- CLI: `boun-scrape scrape [--term ...] [--no-export] [--no-webhooks]`, `boun-scrape daemon [--interval N | --cron "expr"]`.
+- API: `POST /api/v1/scraper/trigger` and `POST /api/v1/scraper/start-daemon`.
 
 ---
 
@@ -121,10 +120,11 @@ Independent of the bulk scrape cycle — queried on demand.
 
 ## 7. Export Artifacts (`pipeline/exporter.py`)
 
-When `export=True` (the default), `generate_all_exports(term, courses, deltas, output_dir)` writes, per term, into `Settings.export_dir` (default `exports/`):
-- `courses_<safe_term>.json` — full course+slot list as JSON.
+When `export=True` (the default), `generate_all_exports(term, courses, deltas, output_dir, ...)` writes per term into `Settings.export_dir` (default `exports/`) from canonical DB rows:
+- `courses_<safe_term>.json` — full course+slot+link/hash list as JSON.
 - `courses_<safe_term>.csv` — one row per course-slot (courses with no slots get one blank-slot row), UTF-8 BOM for Excel compatibility with Turkish characters.
-- `courses_<safe_term>.db` — a standalone SQLite database containing just that term's courses/slots (WAL-checkpointed and truncated before delivery, so no dangling `-wal`/`-shm` sidecar files).
+- `courses_<safe_term>.db` — standalone SQLite database containing that term's `courses`, `course_slots`, scoped `course_syllabi`, and `course_catalog_descriptions` (WAL-checkpointed and truncated).
+- `corpus_<safe_term>.json` — pre-joined search/RAG corpus per section (metadata, registration links, extracted `syllabus_text`, merged `catalog_text`, and normalized SHA-256 hashes for downstream indexing in `boun-archive`).
 - `deltas_<safe_term>.json` — the delta events from that cycle, if any were passed in.
 
 All writes are atomic: content is written to a temp file in the same directory (guaranteeing same-filesystem `os.replace`), then atomically renamed over the target path — a reader downloading via `GET /api/v1/feeds/exports/{term}/{format}` never observes a partially-written file.

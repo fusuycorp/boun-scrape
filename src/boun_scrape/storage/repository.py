@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import json
+import re
 import sqlite3
 from typing import Any
 
@@ -13,9 +14,12 @@ from boun_scrape.domain.dto import (
 )
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
 from boun_scrape.domain.models import (
+    CatalogDescription,
     Course,
     CourseSlot,
+    CourseSyllabus,
     Department,
+    DepartmentStatus,
     QuotaRecord,
     QuotaSnapshot,
     RunStatus,
@@ -53,6 +57,7 @@ def _normalize_timestamp(ts: str | None) -> str | None:
 
 def _row_to_course(row: sqlite3.Row, slots: list[CourseSlot]) -> Course:
     """Map a database row and slot list to a Course domain entity."""
+    keys = set(row.keys())
     return Course(
         id=row["id"],
         term=row["term"],
@@ -69,6 +74,11 @@ def _row_to_course(row: sqlite3.Row, slots: list[CourseSlot]) -> Course:
         sl=row["sl"] or "",
         required_for=row["required_for"] or "",
         departments=row["departments"] or "",
+        desc_url=(row["desc_url"] or "") if "desc_url" in keys else "",
+        description_link_url=(row["description_link_url"] or "") if "description_link_url" in keys else "",
+        syllabus_url=(row["syllabus_url"] or "") if "syllabus_url" in keys else "",
+        syllabus_hash=(row["syllabus_hash"] or "") if "syllabus_hash" in keys else "",
+        catalog_hash=(row["catalog_hash"] or "") if "catalog_hash" in keys else "",
         slots=slots,
     )
 
@@ -86,29 +96,294 @@ def _row_to_slot(row: sqlite3.Row) -> CourseSlot:
     )
 
 
+def _merge_duplicate_courses(courses: list[Course]) -> list[Course]:
+    """Deduplicate incoming courses by section key while merging slots and instructors."""
+    merged: list[Course] = []
+    seen: dict[tuple[str, str, str, str], Course] = {}
+    for course in courses:
+        key = (course.term, course.department, course.course_code, course.section)
+        if key not in seen:
+            seen[key] = course
+            merged.append(course)
+            continue
+        existing = seen[key]
+        existing.slots.extend(course.slots)
+        if not course.instructor:
+            continue
+        existing_set = {s.strip() for s in (existing.instructor or "").split(",") if s.strip()}
+        if course.instructor.strip() not in existing_set:
+            existing.instructor = (
+                f"{existing.instructor}, {course.instructor}"
+                if existing.instructor
+                else course.instructor
+            )
+    return merged
+
+
+def _build_course_filters(filters: CourseFilterParams) -> tuple[str, list[Any]]:
+    """Build parameterized WHERE clause and bind values from CourseFilterParams."""
+    conditions: list[str] = []
+    params: list[Any] = []
+    if filters.term:
+        conditions.append("c.term = ?")
+        params.append(filters.term)
+    if filters.department:
+        conditions.append("c.department = ?")
+        params.append(filters.department.upper())
+    if filters.course_code:
+        conditions.append("(c.course_code LIKE ? OR c.course_code = ?)")
+        params.extend([f"%{filters.course_code}%", filters.course_code])
+    if filters.instructor:
+        conditions.append("c.instructor LIKE ?")
+        params.append(f"%{filters.instructor}%")
+    slot_filters = (
+        (filters.day, "s.day = ?", filters.day),
+        (filters.hour, "s.hour LIKE ?", f"%{filters.hour}%" if filters.hour else None),
+        (filters.room, "s.room LIKE ?", f"%{filters.room}%" if filters.room else None),
+        (filters.slot_title, "s.slot_title LIKE ?", f"%{filters.slot_title}%" if filters.slot_title else None),
+    )
+    for raw_val, expr, bound_val in slot_filters:
+        if raw_val:
+            conditions.append(f"EXISTS (SELECT 1 FROM course_slots s WHERE s.course_id = c.id AND {expr})")
+            params.append(bound_val)
+    if filters.keyword:
+        conditions.append(
+            "(c.course_code LIKE ? OR c.course_name LIKE ? OR c.instructor LIKE ? OR c.department LIKE ?)"
+        )
+        kw = f"%{filters.keyword}%"
+        params.extend([kw, kw, kw, kw])
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+    return where_clause, params
+
+
+def _row_to_delta_event(row: sqlite3.Row) -> CourseDeltaEvent:
+    """Convert a course_deltas database row into a CourseDeltaEvent entity."""
+    try:
+        ctype = ChangeType(row["change_type"])
+    except (ValueError, TypeError):
+        ctype = ChangeType.MODIFIED
+
+    old_val = json.loads(row["previous_data"]) if row["previous_data"] else None
+    new_val = json.loads(row["current_data"]) if row["current_data"] else None
+
+    dept = ""
+    if "department" in row.keys() and row["department"]:
+        dept = str(row["department"])
+    elif isinstance(new_val, dict) and new_val.get("department"):
+        dept = str(new_val["department"])
+    elif isinstance(old_val, dict) and old_val.get("department"):
+        dept = str(old_val["department"])
+    elif row["course_code"]:
+        dept = str(row["course_code"]).strip().split()[0]
+
+    return CourseDeltaEvent(
+        change_type=ctype,
+        term=row["term"],
+        department=dept,
+        course_code=row["course_code"],
+        section=row["section"],
+        timestamp=row["created_at"],
+        old_value=old_val,
+        new_value=new_val,
+        details=f"{ctype.value} on {row['course_code']}.{row['section']}",
+    )
+
+
 class CourseRepository:
     """Repository managing domain persistence, indexing, and queries."""
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
 
+    def _conn_save_departments(
+        self, conn: sqlite3.Connection, term: str, depts: list[Department]
+    ) -> None:
+        if not depts:
+            return
+        conn.executemany(
+            """
+            INSERT INTO departments (code, name, term, url_bolum, cached_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(code, term) DO UPDATE SET
+                name = excluded.name,
+                url_bolum = excluded.url_bolum,
+                cached_at = CURRENT_TIMESTAMP
+            """,
+            [(d.code, d.name, term, d.bolum or d.url) for d in depts],
+        )
+
     def save_departments(self, term: str, depts: list[Department]) -> None:
         """Upsert departments for a specific academic term."""
         if not depts:
             return
-
         with self.db.transaction() as conn:
+            self._conn_save_departments(conn, term, depts)
+
+    def _upsert_course_row(self, conn: sqlite3.Connection, course: Course) -> int | None:
+        """Insert or update a course row, populate course.id, and replace its slots."""
+        content_hash = compute_course_hash(course)
+        row = conn.execute(
+            """
+            INSERT INTO courses (
+                term, department, course_code, section, course_name,
+                instructor, credits, ects, delivery_method, exam_location,
+                exam_date, sl, required_for, departments,
+                desc_url, description_link_url, syllabus_url, syllabus_hash, catalog_hash,
+                content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(term, department, course_code, section) DO UPDATE SET
+                course_name = excluded.course_name,
+                instructor = excluded.instructor,
+                credits = excluded.credits,
+                ects = excluded.ects,
+                delivery_method = excluded.delivery_method,
+                exam_location = excluded.exam_location,
+                exam_date = excluded.exam_date,
+                sl = excluded.sl,
+                required_for = excluded.required_for,
+                departments = excluded.departments,
+                desc_url = excluded.desc_url,
+                description_link_url = excluded.description_link_url,
+                syllabus_url = excluded.syllabus_url,
+                syllabus_hash = excluded.syllabus_hash,
+                catalog_hash = excluded.catalog_hash,
+                content_hash = excluded.content_hash,
+                updated_at = CURRENT_TIMESTAMP
+            RETURNING id
+            """,
+            (
+                course.term,
+                course.department,
+                course.course_code,
+                course.section,
+                course.course_name,
+                course.instructor,
+                course.credits,
+                course.ects,
+                course.delivery_method,
+                course.exam_location,
+                course.exam_date,
+                course.sl,
+                course.required_for,
+                course.departments,
+                course.desc_url,
+                course.description_link_url,
+                course.syllabus_url,
+                course.syllabus_hash,
+                course.catalog_hash,
+                content_hash,
+            ),
+        ).fetchone()
+        course_id = row["id"] if row else None
+        if not course_id:
+            fallback_row = conn.execute(
+                "SELECT id FROM courses WHERE term = ? AND department = ? AND course_code = ? AND section = ?",
+                (course.term, course.department, course.course_code, course.section),
+            ).fetchone()
+            course_id = fallback_row["id"] if fallback_row else None
+
+        if course_id is None:
+            return None
+        course.id = int(course_id)
+        conn.execute("DELETE FROM course_slots WHERE course_id = ?", (course_id,))
+        if course.slots:
             conn.executemany(
                 """
-                INSERT INTO departments (code, name, term, url_bolum, cached_at)
-                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(code, term) DO UPDATE SET
-                    name = excluded.name,
-                    url_bolum = excluded.url_bolum,
-                    cached_at = CURRENT_TIMESTAMP
+                INSERT INTO course_slots (course_id, day, hour, room, slot_title, instructor)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
-                [(d.code, d.name, term, d.bolum or d.url) for d in depts],
+                [
+                    (course_id, s.day, s.hour, s.room, s.slot_title, s.instructor)
+                    for s in course.slots
+                ],
             )
+        return int(course_id)
+
+    def _prune_stale_department_courses(
+        self,
+        conn: sqlite3.Connection,
+        term: str,
+        merged_courses: list[Course],
+        filtered_scraped: list[str] | None,
+    ) -> None:
+        """Delete stale courses in active terms strictly within scraped departments."""
+        if filtered_scraped is None:
+            depts_to_prune = [
+                r["department"]
+                for r in conn.execute(
+                    "SELECT DISTINCT department FROM courses WHERE term = ?", (term,)
+                ).fetchall()
+            ]
+        else:
+            depts_to_prune = filtered_scraped
+
+        if not depts_to_prune:
+            return
+
+        scraped_keys_by_dept: dict[str, set[tuple[str, str]]] = {}
+        for c in merged_courses:
+            scraped_keys_by_dept.setdefault(c.department, set()).add((c.course_code, c.section))
+
+        to_delete_ids: list[int] = []
+        for dept_code in depts_to_prune:
+            current_keys = scraped_keys_by_dept.get(dept_code, set())
+            dept_rows = conn.execute(
+                "SELECT id, course_code, section FROM courses WHERE term = ? AND department = ?",
+                (term, dept_code),
+            ).fetchall()
+            to_delete_ids.extend(
+                r["id"] for r in dept_rows if (r["course_code"], r["section"]) not in current_keys
+            )
+
+        for i in range(0, len(to_delete_ids), 900):
+            chunk = to_delete_ids[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(f"DELETE FROM course_slots WHERE course_id IN ({ph})", chunk)
+            conn.execute(f"DELETE FROM courses WHERE id IN ({ph})", chunk)
+
+    def _conn_save_courses_and_slots(
+        self,
+        conn: sqlite3.Connection,
+        term: str,
+        courses: list[Course],
+        scraped_departments: list[str] | None = None,
+        is_active: bool | None = None,
+    ) -> int:
+        if is_active is None:
+            is_active = self.is_active_term(term)
+
+        filtered_scraped: list[str] | None = None
+        if scraped_departments is not None:
+            filtered_scraped = [
+                d for d in dict.fromkeys(s.strip() for s in scraped_departments if s and s.strip()) if d
+            ]
+
+        merged_courses = _merge_duplicate_courses(courses)
+        for course in merged_courses:
+            self._upsert_course_row(conn, course)
+
+        if is_active:
+            self._prune_stale_department_courses(conn, term, merged_courses, filtered_scraped)
+
+        depts_to_update = (
+            set(filtered_scraped)
+            if filtered_scraped is not None
+            else {c.department for c in merged_courses}
+        )
+        dept_counts: dict[str, int] = {}
+        for c in merged_courses:
+            dept_counts[c.department] = dept_counts.get(c.department, 0) + 1
+
+        for dept_code in depts_to_update:
+            self._conn_update_department_scrape_status(
+                conn,
+                term=term,
+                code=dept_code,
+                course_count=dept_counts.get(dept_code, 0),
+                status=DepartmentStatus.COMPLETED,
+                error=None,
+            )
+        return len(merged_courses)
 
     def save_courses_and_slots(
         self,
@@ -128,232 +403,25 @@ class CourseRepository:
 
         Returns the total number of courses persisted.
         """
-        if is_active is None:
-            is_active = self.is_active_term(term)
-
-        # Normalise scraped_departments: dedupe, strip, drop empties (guards S-02)
-        filtered_scraped: list[str] | None = None
-        if scraped_departments is not None:
-            filtered_scraped = [d for d in dict.fromkeys(s.strip() for s in scraped_departments if s and s.strip()) if d]
         with self.db.transaction() as conn:
-            # 1. Deduplicate/merge incoming course slots and instructors
-            merged_courses: list[Course] = []
-            seen_course_keys: dict[tuple[str, str, str, str], Course] = {}
-            for course in courses:
-                key = (course.term, course.department, course.course_code, course.section)
-                if key in seen_course_keys:
-                    existing = seen_course_keys[key]
-                    existing.slots.extend(course.slots)
-                    if course.instructor:
-                        existing_set = {s.strip() for s in (existing.instructor or "").split(",") if s.strip()}
-                        if course.instructor.strip() not in existing_set:
-                            existing.instructor = (
-                                f"{existing.instructor}, {course.instructor}"
-                                if existing.instructor
-                                else course.instructor
-                            )
-                else:
-                    seen_course_keys[key] = course
-                    merged_courses.append(course)
-
-            # 2. Upsert courses preserving stable surrogate IDs (ON CONFLICT DO UPDATE RETURNING id)
-            for course in merged_courses:
-                content_hash = compute_course_hash(course)
-                cursor = conn.execute(
-                    """
-                    INSERT INTO courses (
-                        term, department, course_code, section, course_name,
-                        instructor, credits, ects, delivery_method, exam_location,
-                        exam_date, sl, required_for, departments, content_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(term, department, course_code, section) DO UPDATE SET
-                        course_name = excluded.course_name,
-                        instructor = excluded.instructor,
-                        credits = excluded.credits,
-                        ects = excluded.ects,
-                        delivery_method = excluded.delivery_method,
-                        exam_location = excluded.exam_location,
-                        exam_date = excluded.exam_date,
-                        sl = excluded.sl,
-                        required_for = excluded.required_for,
-                        departments = excluded.departments,
-                        content_hash = excluded.content_hash,
-                        updated_at = CURRENT_TIMESTAMP
-                    RETURNING id
-                    """,
-                    (
-                        course.term,
-                        course.department,
-                        course.course_code,
-                        course.section,
-                        course.course_name,
-                        course.instructor,
-                        course.credits,
-                        course.ects,
-                        course.delivery_method,
-                        course.exam_location,
-                        course.exam_date,
-                        course.sl,
-                        course.required_for,
-                        course.departments,
-                        content_hash,
-                    ),
-                )
-                row = cursor.fetchone()
-                course_id = row["id"] if row else None
-                if not course_id:
-                    fallback_row = conn.execute(
-                        "SELECT id FROM courses WHERE term = ? AND department = ? AND course_code = ? AND section = ?",
-                        (course.term, course.department, course.course_code, course.section),
-                    ).fetchone()
-                    course_id = fallback_row["id"] if fallback_row else None
-
-                if course_id is not None:
-                    conn.execute("DELETE FROM course_slots WHERE course_id = ?", (course_id,))
-                    if course.slots:
-                        conn.executemany(
-                            """
-                            INSERT INTO course_slots (course_id, day, hour, room, slot_title, instructor)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            [
-                                (
-                                    course_id,
-                                    s.day,
-                                    s.hour,
-                                    s.room,
-                                    s.slot_title,
-                                    s.instructor,
-                                )
-                                for s in course.slots
-                            ],
-                        )
-
-            # 3. Selective pruning for active terms: prune only courses absent from scraped departments
-            if is_active:
-                depts_to_prune: list[str] = []
-                if filtered_scraped is None:
-                    depts_to_prune = [
-                        r["department"]
-                        for r in conn.execute(
-                            "SELECT DISTINCT department FROM courses WHERE term = ?",
-                            (term,),
-                        ).fetchall()
-                    ]
-                elif filtered_scraped:
-                    depts_to_prune = filtered_scraped
-
-                if depts_to_prune:
-                    scraped_keys_by_dept: dict[str, set[tuple[str, str]]] = {}
-                    for c in merged_courses:
-                        scraped_keys_by_dept.setdefault(c.department, set()).add(
-                            (c.course_code, c.section)
-                        )
-
-                    to_delete_ids: list[int] = []
-                    for dept_code in depts_to_prune:
-                        current_keys = scraped_keys_by_dept.get(dept_code, set())
-                        dept_rows = conn.execute(
-                            "SELECT id, course_code, section FROM courses WHERE term = ? AND department = ?",
-                            (term, dept_code),
-                        ).fetchall()
-                        for r in dept_rows:
-                            if (r["course_code"], r["section"]) not in current_keys:
-                                to_delete_ids.append(r["id"])
-
-                    if to_delete_ids:
-                        for i in range(0, len(to_delete_ids), 900):
-                            chunk = to_delete_ids[i : i + 900]
-                            ph = ",".join("?" for _ in chunk)
-                            conn.execute(
-                                f"DELETE FROM course_slots WHERE course_id IN ({ph})",
-                                chunk,
-                            )
-                            conn.execute(
-                                f"DELETE FROM courses WHERE id IN ({ph})",
-                                chunk,
-                            )
-
-            # Update per-department course counts and COMPLETED status
-            depts_to_update = (
-                set(filtered_scraped)
-                if filtered_scraped is not None
-                else {c.department for c in merged_courses}
+            return self._conn_save_courses_and_slots(
+                conn,
+                term=term,
+                courses=courses,
+                scraped_departments=scraped_departments,
+                is_active=is_active,
             )
-            dept_counts: dict[str, int] = {}
-            for c in merged_courses:
-                dept_counts[c.department] = dept_counts.get(c.department, 0) + 1
-
-            for dept_code in depts_to_update:
-                cnt = dept_counts.get(dept_code, 0)
-                conn.execute(
-                    """
-                    UPDATE departments
-                    SET last_scraped_at = CURRENT_TIMESTAMP,
-                        course_count = ?,
-                        last_status = 'COMPLETED',
-                        last_error = NULL
-                    WHERE term = ? AND code = ?
-                    """,
-                    (cnt, term, dept_code),
-                )
-
-        return len(merged_courses)
 
     def get_courses(self, filters: CourseFilterParams) -> tuple[list[Course], int]:
         """Query courses with pagination, filters, and eager slot fetching."""
-        conditions: list[str] = []
-        params: list[Any] = []
-
-        if filters.term:
-            conditions.append("c.term = ?")
-            params.append(filters.term)
-        if filters.department:
-            conditions.append("c.department = ?")
-            params.append(filters.department.upper())
-        if filters.course_code:
-            conditions.append("(c.course_code LIKE ? OR c.course_code = ?)")
-            params.extend([f"%{filters.course_code}%", filters.course_code])
-        if filters.instructor:
-            conditions.append("c.instructor LIKE ?")
-            params.append(f"%{filters.instructor}%")
-        if filters.day:
-            conditions.append(
-                "EXISTS (SELECT 1 FROM course_slots s WHERE s.course_id = c.id AND s.day = ?)"
-            )
-            params.append(filters.day)
-        if filters.hour:
-            conditions.append(
-                "EXISTS (SELECT 1 FROM course_slots s WHERE s.course_id = c.id AND s.hour LIKE ?)"
-            )
-            params.append(f"%{filters.hour}%")
-        if filters.room:
-            conditions.append(
-                "EXISTS (SELECT 1 FROM course_slots s WHERE s.course_id = c.id AND s.room LIKE ?)"
-            )
-            params.append(f"%{filters.room}%")
-        if filters.slot_title:
-            conditions.append(
-                "EXISTS (SELECT 1 FROM course_slots s WHERE s.course_id = c.id AND s.slot_title LIKE ?)"
-            )
-            params.append(f"%{filters.slot_title}%")
-        if filters.keyword:
-            conditions.append(
-                "(c.course_code LIKE ? OR c.course_name LIKE ? OR c.instructor LIKE ? OR c.department LIKE ?)"
-            )
-            kw = f"%{filters.keyword}%"
-            params.extend([kw, kw, kw, kw])
-
-        where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        where_clause, params = _build_course_filters(filters)
 
         with self.db.connection() as conn:
-            # Get total count
             count_query = f"SELECT COUNT(*) AS total FROM courses c {where_clause}"
             total = conn.execute(count_query, params).fetchone()["total"]
             if total == 0:
                 return [], 0
 
-            # Get paginated course rows
             offset = (filters.page - 1) * filters.size
             course_query = f"""
                 SELECT c.*
@@ -591,54 +659,64 @@ class CourseRepository:
         runs = self.get_scrape_runs(term=term, limit=1)
         return runs[0] if runs else None
 
+    def _conn_save_deltas(
+        self,
+        conn: sqlite3.Connection,
+        deltas: list[CourseDeltaEvent],
+        run_id: str | None = None,
+    ) -> None:
+        if not deltas:
+            return
+        rows_to_insert: list[tuple[Any, ...]] = []
+        for d in deltas:
+            change_type_str = (
+                d.change_type.value if isinstance(d.change_type, ChangeType) else str(d.change_type)
+            )
+            diff_fields = None
+            if d.new_value and d.old_value:
+                diff_fields = json.dumps(
+                    [k for k in d.new_value if d.new_value.get(k) != d.old_value.get(k)]
+                )
+            elif d.new_value or d.old_value:
+                src_dict = d.new_value or d.old_value or {}
+                diff_fields = json.dumps(list(src_dict.keys()))
+
+            dept = (d.department or "").strip()
+            if not dept and d.course_code:
+                dept = d.course_code.strip().split()[0]
+
+            rows_to_insert.append(
+                (
+                    run_id,
+                    d.term,
+                    dept,
+                    change_type_str,
+                    d.course_code,
+                    d.section,
+                    diff_fields,
+                    json.dumps(d.old_value) if d.old_value else None,
+                    json.dumps(d.new_value) if d.new_value else None,
+                    d.timestamp,
+                )
+            )
+        conn.executemany(
+            """
+            INSERT INTO course_deltas (
+                run_id, term, department, change_type, course_code, section,
+                diff_fields, previous_data, current_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows_to_insert,
+        )
+
     def save_deltas(
         self, deltas: list[CourseDeltaEvent], run_id: str | None = None
     ) -> None:
         """Persist course change delta events."""
         if not deltas:
             return
-
         with self.db.transaction() as conn:
-            for d in deltas:
-                change_type_str = (
-                    d.change_type.value
-                    if isinstance(d.change_type, ChangeType)
-                    else str(d.change_type)
-                )
-                diff_fields = None
-                if d.new_value and d.old_value:
-                    diff_fields = json.dumps(
-                        [k for k in d.new_value if d.new_value.get(k) != d.old_value.get(k)]
-                    )
-                elif d.new_value:
-                    diff_fields = json.dumps(list(d.new_value.keys()))
-                elif d.old_value:
-                    diff_fields = json.dumps(list(d.old_value.keys()))
-
-                dept = (d.department or "").strip()
-                if not dept and d.course_code:
-                    dept = d.course_code.strip().split()[0]
-
-                conn.execute(
-                    """
-                    INSERT INTO course_deltas (
-                        run_id, term, department, change_type, course_code, section,
-                        diff_fields, previous_data, current_data, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        run_id,
-                        d.term,
-                        dept,
-                        change_type_str,
-                        d.course_code,
-                        d.section,
-                        diff_fields,
-                        json.dumps(d.old_value) if d.old_value else None,
-                        json.dumps(d.new_value) if d.new_value else None,
-                        d.timestamp,
-                    ),
-                )
+            self._conn_save_deltas(conn, deltas, run_id=run_id)
 
     def get_deltas(
         self,
@@ -655,27 +733,20 @@ class CourseRepository:
         conditions: list[str] = []
         params: list[Any] = []
 
-        if term:
-            conditions.append("term = ?")
-            params.append(term)
-        if department:
-            conditions.append("department = ?")
-            params.append(department)
-        if run_id:
-            conditions.append("run_id = ?")
-            params.append(run_id)
+        for col, val in (("term", term), ("department", department), ("run_id", run_id)):
+            if val:
+                conditions.append(f"{col} = ?")
+                params.append(val)
 
         after_norm = _normalize_timestamp(after_timestamp)
         since_norm = _normalize_timestamp(since)
         until_norm = _normalize_timestamp(until)
-
         if after_norm:
             conditions.append("replace(created_at, ' ', 'T') > ?")
             params.append(after_norm)
         elif since_norm:
             conditions.append("replace(created_at, ' ', 'T') >= ?")
             params.append(since_norm)
-
         if until_norm:
             conditions.append("replace(created_at, ' ', 'T') <= ?")
             params.append(until_norm)
@@ -692,39 +763,11 @@ class CourseRepository:
 
         with self.db.connection() as conn:
             rows = conn.execute(query, params).fetchall()
-            events: list[CourseDeltaEvent] = []
+            events = []
             for r in rows:
-                try:
-                    ctype = ChangeType(r["change_type"])
-                except (ValueError, TypeError):
-                    ctype = ChangeType.MODIFIED
-
-                old_val = json.loads(r["previous_data"]) if r["previous_data"] else None
-                new_val = json.loads(r["current_data"]) if r["current_data"] else None
-
-                dept = ""
-                if "department" in r.keys() and r["department"]:
-                    dept = str(r["department"])
-                elif new_val and isinstance(new_val, dict) and "department" in new_val:
-                    dept = str(new_val["department"])
-                elif old_val and isinstance(old_val, dict) and "department" in old_val:
-                    dept = str(old_val["department"])
-                if not dept and r["course_code"]:
-                    dept = str(r["course_code"]).strip().split()[0]
-
-                events.append(
-                    CourseDeltaEvent(
-                        change_type=ctype,
-                        term=r["term"],
-                        department=dept,
-                        course_code=r["course_code"],
-                        section=r["section"],
-                        timestamp=r["created_at"],
-                        old_value=old_val,
-                        new_value=new_val,
-                        details=r["diff_fields"],
-                    )
-                )
+                ev = _row_to_delta_event(r)
+                ev.details = r["diff_fields"]
+                events.append(ev)
             return events
 
     def save_quota_snapshots_bulk(
@@ -861,56 +904,74 @@ class CourseRepository:
                 for row in rows
             ]
 
+    def _conn_update_department_scrape_status(
+        self,
+        conn: sqlite3.Connection,
+        term: str,
+        code: str,
+        course_count: int | None = None,
+        status: DepartmentStatus | str = DepartmentStatus.COMPLETED,
+        error: str | None = None,
+    ) -> None:
+        status_str = status.value if isinstance(status, DepartmentStatus) else DepartmentStatus(str(status)).value
+        if course_count is not None:
+            conn.execute(
+                """
+                UPDATE departments
+                SET last_scraped_at = CURRENT_TIMESTAMP,
+                    course_count = ?,
+                    last_status = ?,
+                    last_error = ?
+                WHERE term = ? AND code = ?
+                """,
+                (course_count, status_str, error, term, code),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE departments
+                SET last_scraped_at = CURRENT_TIMESTAMP,
+                    last_status = ?,
+                    last_error = ?
+                WHERE term = ? AND code = ?
+                """,
+                (status_str, error, term, code),
+            )
+
     def update_department_scrape_status(
         self,
         term: str,
         code: str,
         course_count: int | None = None,
-        status: str = "COMPLETED",
+        status: DepartmentStatus | str = DepartmentStatus.COMPLETED,
         error: str | None = None,
     ) -> None:
         """Update the scrape outcome and timestamp for a single department."""
-        with self.db.connection() as conn:
-            if course_count is not None:
-                conn.execute(
-                    """
-                    UPDATE departments
-                    SET last_scraped_at = CURRENT_TIMESTAMP,
-                        course_count = ?,
-                        last_status = ?,
-                        last_error = ?
-                    WHERE term = ? AND code = ?
-                    """,
-                    (course_count, status, error, term, code),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE departments
-                    SET last_scraped_at = CURRENT_TIMESTAMP,
-                        last_status = ?,
-                        last_error = ?
-                    WHERE term = ? AND code = ?
-                    """,
-                    (status, error, term, code),
-                )
-            conn.commit()
+        with self.db.transaction() as conn:
+            self._conn_update_department_scrape_status(
+                conn,
+                term=term,
+                code=code,
+                course_count=course_count,
+                status=status,
+                error=error,
+            )
 
     def get_completed_department_codes(self, term: str) -> set[str]:
         """Return the set of department codes that have been successfully scraped for a term."""
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT code FROM departments WHERE term = ? AND last_status = 'COMPLETED'",
-                (term,),
+                "SELECT code FROM departments WHERE term = ? AND last_status = ?",
+                (term, DepartmentStatus.COMPLETED.value),
             ).fetchall()
             return {row["code"] for row in rows}
 
     def get_failed_department_codes(self, term: str) -> list[str]:
-        """Return the list of department codes that failed to scrape for a term."""
+        """Return department codes in FAILED or QUARANTINED state for a term."""
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT code FROM departments WHERE term = ? AND last_status = 'FAILED' ORDER BY code ASC",
-                (term,),
+                "SELECT code FROM departments WHERE term = ? AND last_status IN (?, ?) ORDER BY code ASC",
+                (term, DepartmentStatus.FAILED.value, DepartmentStatus.QUARANTINED.value),
             ).fetchall()
             return [row["code"] for row in rows]
 
@@ -927,31 +988,37 @@ class CourseRepository:
                 (term,),
             ).fetchall()
 
-            dept_items = [
-                DepartmentCoverageItemDTO(
-                    code=row["code"],
-                    name=row["name"],
-                    term=row["term"],
-                    course_count=row["course_count"] or 0,
-                    last_scraped_at=row["last_scraped_at"],
-                    status=row["last_status"] or "PENDING",
-                    error_message=row["last_error"],
-                    cached_at=row["cached_at"],
+            dept_items: list[DepartmentCoverageItemDTO] = []
+            for row in rows:
+                try:
+                    dept_status = DepartmentStatus(row["last_status"] or DepartmentStatus.PENDING.value)
+                except ValueError:
+                    dept_status = DepartmentStatus.PENDING
+                dept_items.append(
+                    DepartmentCoverageItemDTO(
+                        code=row["code"],
+                        name=row["name"],
+                        term=row["term"],
+                        course_count=row["course_count"] or 0,
+                        last_scraped_at=row["last_scraped_at"],
+                        status=dept_status,
+                        error_message=row["last_error"],
+                        cached_at=row["cached_at"],
+                    )
                 )
-                for row in rows
-            ]
 
             total_depts = len(dept_items)
-            completed = sum(1 for d in dept_items if d.status == "COMPLETED")
-            failed = sum(1 for d in dept_items if d.status == "FAILED")
+            completed = sum(1 for d in dept_items if d.status == DepartmentStatus.COMPLETED)
+            quarantined = sum(1 for d in dept_items if d.status == DepartmentStatus.QUARANTINED)
+            failed = sum(
+                1 for d in dept_items if d.status in (DepartmentStatus.FAILED, DepartmentStatus.QUARANTINED)
+            )
             pending = total_depts - completed - failed
             total_courses = sum(d.course_count for d in dept_items)
             pct = round((completed / total_depts * 100), 1) if total_depts > 0 else 0.0
 
-            last_scraped = None
             scraped_times = [d.last_scraped_at for d in dept_items if d.last_scraped_at]
-            if scraped_times:
-                last_scraped = max(scraped_times)
+            last_scraped = max(scraped_times) if scraped_times else None
 
             return TermCoverageSummaryDTO(
                 term=term,
@@ -959,6 +1026,7 @@ class CourseRepository:
                 completed_departments=completed,
                 pending_departments=pending,
                 failed_departments=failed,
+                quarantined_departments=quarantined,
                 total_courses=total_courses,
                 percent_complete=pct,
                 last_scraped_at=last_scraped,
@@ -976,6 +1044,7 @@ class CourseRepository:
         completed = sum(s.completed_departments for s in term_summaries)
         pending = sum(s.pending_departments for s in term_summaries)
         failed = sum(s.failed_departments for s in term_summaries)
+        quarantined = sum(s.quarantined_departments for s in term_summaries)
         total_courses = sum(s.total_courses for s in term_summaries)
         pct = round((completed / total_depts * 100), 1) if total_depts > 0 else 0.0
 
@@ -985,7 +1054,237 @@ class CourseRepository:
             completed_departments=completed,
             pending_departments=pending,
             failed_departments=failed,
+            quarantined_departments=quarantined,
             total_courses=total_courses,
             percent_complete=pct,
             terms=term_summaries,
+        )
+
+    def _conn_save_syllabi(self, conn: sqlite3.Connection, syllabi: list[CourseSyllabus]) -> int:
+        if not syllabi:
+            return 0
+        conn.executemany(
+            """
+            INSERT INTO course_syllabi (
+                syllabus_url, content_type, byte_size, sha256,
+                etag, last_modified, raw_content, extracted_text, fetched_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+            ON CONFLICT(syllabus_url) DO UPDATE SET
+                content_type = excluded.content_type,
+                byte_size = excluded.byte_size,
+                sha256 = excluded.sha256,
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
+                raw_content = CASE
+                    WHEN length(excluded.raw_content) > 0 THEN excluded.raw_content
+                    ELSE course_syllabi.raw_content
+                END,
+                extracted_text = excluded.extracted_text,
+                fetched_at = excluded.fetched_at
+            """,
+            [
+                (
+                    s.syllabus_url,
+                    s.content_type,
+                    s.byte_size,
+                    s.sha256,
+                    s.etag,
+                    s.last_modified,
+                    sqlite3.Binary(s.raw_content) if s.raw_content else b"",
+                    s.extracted_text,
+                    s.fetched_at,
+                )
+                for s in syllabi
+            ],
+        )
+        return len(syllabi)
+
+    def save_syllabi(self, syllabi: list[CourseSyllabus]) -> int:
+        """Upsert extracted course syllabus payloads and text."""
+        if not syllabi:
+            return 0
+        with self.db.transaction() as conn:
+            return self._conn_save_syllabi(conn, syllabi)
+
+    def get_syllabi_by_urls(
+        self, urls: list[str] | None = None, *, include_raw_bytes: bool = False
+    ) -> dict[str, CourseSyllabus]:
+        """Load cached syllabi keyed by syllabus_url."""
+        cols = (
+            "syllabus_url, content_type, byte_size, sha256, etag, last_modified, "
+            f"{'raw_content' if include_raw_bytes else 'NULL AS raw_content'}, "
+            "extracted_text, fetched_at"
+        )
+        with self.db.connection() as conn:
+            if urls is None:
+                rows = conn.execute(f"SELECT {cols} FROM course_syllabi").fetchall()
+            elif not urls:
+                return {}
+            else:
+                rows = []
+                unique_urls = list(dict.fromkeys(urls))
+                for i in range(0, len(unique_urls), 900):
+                    chunk = unique_urls[i : i + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        conn.execute(
+                            f"SELECT {cols} FROM course_syllabi WHERE syllabus_url IN ({ph})",
+                            chunk,
+                        ).fetchall()
+                    )
+
+        return {
+            r["syllabus_url"]: CourseSyllabus(
+                syllabus_url=r["syllabus_url"],
+                content_type=r["content_type"] or "",
+                byte_size=int(r["byte_size"] or 0),
+                sha256=r["sha256"] or "",
+                etag=r["etag"] or "",
+                last_modified=r["last_modified"] or "",
+                raw_content=bytes(r["raw_content"]) if r["raw_content"] else b"",
+                extracted_text=r["extracted_text"] or "",
+                fetched_at=r["fetched_at"],
+            )
+            for r in rows
+        }
+
+    def get_syllabus_by_url(
+        self, url: str, *, include_raw_bytes: bool = True
+    ) -> CourseSyllabus | None:
+        """Fetch a single syllabus record by URL."""
+        if not url:
+            return None
+        return self.get_syllabi_by_urls([url], include_raw_bytes=include_raw_bytes).get(url)
+
+    def _conn_save_catalog_descriptions(
+        self, conn: sqlite3.Connection, items: list[CatalogDescription]
+    ) -> int:
+        if not items:
+            return 0
+        conn.executemany(
+            """
+            INSERT INTO course_catalog_descriptions (
+                course_code, display_code, title, en_url, tr_url,
+                en_text, tr_text, canonical_text, content_hash, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+            ON CONFLICT(course_code) DO UPDATE SET
+                display_code = excluded.display_code,
+                title = excluded.title,
+                en_url = excluded.en_url,
+                tr_url = excluded.tr_url,
+                en_text = excluded.en_text,
+                tr_text = excluded.tr_text,
+                canonical_text = excluded.canonical_text,
+                content_hash = excluded.content_hash,
+                updated_at = excluded.updated_at
+            """,
+            [
+                (
+                    item.course_code,
+                    item.display_code,
+                    item.title,
+                    item.en_url,
+                    item.tr_url,
+                    item.en_text,
+                    item.tr_text,
+                    item.canonical_text,
+                    item.content_hash,
+                    item.updated_at,
+                )
+                for item in items
+            ],
+        )
+        return len(items)
+
+    def save_catalog_descriptions(self, items: list[CatalogDescription]) -> int:
+        """Upsert merged EN/TR university catalog descriptions by normalized course_code."""
+        if not items:
+            return 0
+        with self.db.transaction() as conn:
+            return self._conn_save_catalog_descriptions(conn, items)
+
+    def persist_scrape_cycle(
+        self,
+        *,
+        term: str,
+        departments: list[Department],
+        failed_statuses: list[tuple[str, int | None, DepartmentStatus, str | None]],
+        courses: list[Course],
+        scraped_departments: list[str],
+        syllabi: list[CourseSyllabus],
+        catalog_descriptions: list[CatalogDescription],
+        deltas: list[CourseDeltaEvent],
+        run_id: str,
+        is_active: bool | None = None,
+    ) -> int:
+        """Persist all artifacts of a single scrape cycle atomically in one transaction."""
+        resolved_active = self.is_active_term(term) if is_active is None else is_active
+        with self.db.transaction() as conn:
+            self._conn_save_departments(conn, term, departments)
+            for dept_code, course_count, dept_status, err_msg in failed_statuses:
+                self._conn_update_department_scrape_status(
+                    conn,
+                    term=term,
+                    code=dept_code,
+                    course_count=course_count,
+                    status=dept_status,
+                    error=err_msg,
+                )
+            persisted = self._conn_save_courses_and_slots(
+                conn,
+                term=term,
+                courses=courses,
+                scraped_departments=scraped_departments,
+                is_active=resolved_active,
+            )
+            self._conn_save_syllabi(conn, syllabi)
+            self._conn_save_catalog_descriptions(conn, catalog_descriptions)
+            self._conn_save_deltas(conn, deltas, run_id=run_id)
+            return persisted
+
+    def get_catalog_descriptions(self) -> dict[str, CatalogDescription]:
+        """Fetch all stored university catalog descriptions keyed by normalized course_code."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM course_catalog_descriptions ORDER BY course_code ASC"
+            ).fetchall()
+        return {
+            r["course_code"]: CatalogDescription(
+                course_code=r["course_code"],
+                display_code=r["display_code"] or "",
+                title=r["title"] or "",
+                en_url=r["en_url"] or "",
+                tr_url=r["tr_url"] or "",
+                en_text=r["en_text"] or "",
+                tr_text=r["tr_text"] or "",
+                canonical_text=r["canonical_text"] or "",
+                content_hash=r["content_hash"] or "",
+                updated_at=r["updated_at"],
+            )
+            for r in rows
+        }
+
+    def get_catalog_description(self, course_code: str) -> CatalogDescription | None:
+        """Fetch a single catalog description by raw or normalized course_code."""
+        norm = re.sub(r"\s+", "", course_code or "").strip().upper()
+        if not norm:
+            return None
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM course_catalog_descriptions WHERE course_code = ?",
+                (norm,),
+            ).fetchone()
+        if row is None:
+            return None
+        return CatalogDescription(
+            course_code=row["course_code"],
+            display_code=row["display_code"] or "",
+            title=row["title"] or "",
+            en_url=row["en_url"] or "",
+            tr_url=row["tr_url"] or "",
+            en_text=row["en_text"] or "",
+            tr_text=row["tr_text"] or "",
+            canonical_text=row["canonical_text"] or "",
+            content_hash=row["content_hash"] or "",
+            updated_at=row["updated_at"],
         )

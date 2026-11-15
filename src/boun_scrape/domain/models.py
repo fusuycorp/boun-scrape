@@ -37,8 +37,42 @@ class RunStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
+    PARTIAL = "partial"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class DepartmentStatus(StrEnum):
+    """Explicit scrape lifecycle state for a department within a term."""
+
+    PENDING = "PENDING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    QUARANTINED = "QUARANTINED"
+
+
+class SchedulerDaemonState(StrEnum):
+    """Explicit lifecycle state for the scheduler background daemon loop."""
+
+    STOPPED = "stopped"
+    RUNNING = "running"
+    STOPPING = "stopping"
+
+
+class SchedulerCycleState(StrEnum):
+    """Explicit execution state for a single scrape cycle."""
+
+    IDLE = "idle"
+    SCRAPING = "scraping"
+
+
+def compute_run_status(total_departments: int, completed_departments: int) -> RunStatus:
+    """Pure transition helper mapping department outcomes to a terminal RunStatus."""
+    if total_departments <= 0 or completed_departments >= total_departments:
+        return RunStatus.COMPLETED
+    if completed_departments <= 0:
+        return RunStatus.FAILED
+    return RunStatus.PARTIAL
 
 
 @dataclass(slots=True, kw_only=True)
@@ -86,6 +120,11 @@ class Course:
     departments: str = ""
     slots: list[CourseSlot] = field(default_factory=list)
     raw_code: str | None = None
+    desc_url: str = ""
+    description_link_url: str = ""
+    syllabus_url: str = ""
+    syllabus_hash: str = ""
+    catalog_hash: str = ""
 
     def __post_init__(self) -> None:
         if not self.instructors and self.instructor:
@@ -99,6 +138,37 @@ class Course:
         if self.section:
             return f"{self.course_code}.{self.section}"
         return self.course_code
+
+
+@dataclass(slots=True, kw_only=True)
+class CourseSyllabus:
+    """Extracted syllabus artifact and metadata for a course section."""
+
+    syllabus_url: str
+    content_type: str = ""
+    byte_size: int = 0
+    sha256: str = ""
+    etag: str = ""
+    last_modified: str = ""
+    raw_content: bytes = b""
+    extracted_text: str = ""
+    fetched_at: str | None = None
+
+
+@dataclass(slots=True, kw_only=True)
+class CatalogDescription:
+    """University catalog course description merged across EN/TR sources."""
+
+    course_code: str
+    display_code: str = ""
+    title: str = ""
+    en_url: str = ""
+    tr_url: str = ""
+    en_text: str = ""
+    tr_text: str = ""
+    canonical_text: str = ""
+    content_hash: str = ""
+    updated_at: str | None = None
 
 
 @dataclass(slots=True, kw_only=True)
@@ -136,6 +206,8 @@ class TermScrapeResult:
     succeeded_departments: list[str] = field(default_factory=list)
     failed_departments: list[str] = field(default_factory=list)
     quarantined_departments: list[str] = field(default_factory=list)
+    updated_syllabi: list[CourseSyllabus] = field(default_factory=list)
+    catalog_descriptions: list[CatalogDescription] = field(default_factory=list)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -199,6 +271,11 @@ def course_to_dict(course: Course) -> dict[str, Any]:
         "sl": course.sl,
         "required_for": course.required_for,
         "departments": course.departments,
+        "desc_url": course.desc_url,
+        "description_link_url": course.description_link_url,
+        "syllabus_url": course.syllabus_url,
+        "syllabus_hash": course.syllabus_hash,
+        "catalog_hash": course.catalog_hash,
         "slots": slots,
     }
 

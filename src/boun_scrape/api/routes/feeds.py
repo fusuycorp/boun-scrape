@@ -31,6 +31,7 @@ FORMAT_MEDIA_TYPES: dict[str, tuple[str, str]] = {
     "csv": ("text/csv; charset=utf-8", "csv"),
     "sqlite": ("application/vnd.sqlite3", "db"),
     "db": ("application/vnd.sqlite3", "db"),
+    "corpus": ("application/json", "json"),
 }
 
 
@@ -149,6 +150,32 @@ def get_quota_snapshots(
     return dtos
 
 
+def _build_term_candidates(term: str) -> list[str]:
+    """Build normalized candidate term strings from URL path parameter."""
+    import re
+
+    term_candidates = [term]
+    if "_" in term:
+        term_candidates.append(term.replace("_", "/"))
+    if "/" in term:
+        term_candidates.append(term.replace("/", "_"))
+    if re.match(r"^\d{4}-\d{4}-\d$", term):
+        term_candidates.append(re.sub(r"^(\d{4})-(\d{4}-\d)$", r"\1/\2", term))
+        term_candidates.append(re.sub(r"^(\d{4})-(\d{4}-\d)$", r"\1_\2", term))
+    return term_candidates
+
+
+def _find_existing_export_path(
+    export_dir: Path, file_prefix: str, ext: str, term_candidates: list[str]
+) -> Path | None:
+    """Return existing export artifact path for the first matching term candidate."""
+    for cand in term_candidates:
+        cand_path = export_dir / f"{file_prefix}_{_sanitize_term(cand)}.{ext}"
+        if cand_path.exists():
+            return cand_path
+    return None
+
+
 @router.get(
     "/feeds/exports/{term}/{format}",
     summary="Download compiled course export artifact",
@@ -159,7 +186,7 @@ async def download_export(
     repo: Annotated[CourseRepository, Depends(get_course_repo_dep)],
     settings: Annotated[Settings, Depends(get_settings_dep)],
 ) -> FileResponse:
-    """Download compiled JSON, CSV, or standalone SQLite database artifact for a given term."""
+    """Download compiled JSON, CSV, corpus, or standalone SQLite artifact for a given term."""
     fmt = format.lower().strip()
     if fmt not in FORMAT_MEDIA_TYPES:
         supported = ", ".join(sorted(FORMAT_MEDIA_TYPES.keys()))
@@ -170,37 +197,15 @@ async def download_export(
 
     media_type, ext = FORMAT_MEDIA_TYPES[fmt]
     export_dir = Path(settings.export_dir)
+    term_candidates = _build_term_candidates(term)
+    file_prefix = "corpus" if fmt == "corpus" else "courses"
+    target_path = _find_existing_export_path(export_dir, file_prefix, ext, term_candidates)
 
-    # Resolve candidate term representations (e.g. 2026/2027-1, 2026_2027-1, 2026-2027-1)
-    import re
-    term_candidates = [term]
-    if "_" in term:
-        term_candidates.append(term.replace("_", "/"))
-    if "/" in term:
-        term_candidates.append(term.replace("/", "_"))
-    if re.match(r"^\d{4}-\d{4}-\d$", term):
-        term_candidates.append(re.sub(r"^(\d{4})-(\d{4}-\d)$", r"\1/\2", term))
-        term_candidates.append(re.sub(r"^(\d{4})-(\d{4}-\d)$", r"\1_\2", term))
-
-    target_path = None
-    for cand in term_candidates:
-        cand_safe = _sanitize_term(cand)
-        cand_path = export_dir / f"courses_{cand_safe}.{ext}"
-        if cand_path.exists():
-            target_path = cand_path
-            break
-
-    if target_path is None or not target_path.exists():
+    if target_path is None:
         async with _export_async_lock:
-            for cand in term_candidates:
-                cand_safe = _sanitize_term(cand)
-                cand_path = export_dir / f"courses_{cand_safe}.{ext}"
-                if cand_path.exists():
-                    target_path = cand_path
-                    break
-
-            if target_path is None or not target_path.exists():
-                courses = []
+            target_path = _find_existing_export_path(export_dir, file_prefix, ext, term_candidates)
+            if target_path is None:
+                courses: list[Any] = []
                 resolved_term = term
                 for cand in term_candidates:
                     courses = await asyncio.to_thread(repo.get_courses_by_term, cand)
@@ -213,9 +218,25 @@ async def download_export(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"No courses or exports available for term '{term}'.",
                     )
-                safe_term = _sanitize_term(resolved_term)
-                await asyncio.to_thread(generate_all_exports, term=resolved_term, courses=courses, output_dir=export_dir)
-                target_path = export_dir / f"courses_{safe_term}.{ext}"
+                syl_urls = list({c.syllabus_url for c in courses if c.syllabus_url})
+                need_raw = fmt != "corpus"
+                syllabi_by_url = (
+                    await asyncio.to_thread(
+                        repo.get_syllabi_by_urls, syl_urls, include_raw_bytes=need_raw
+                    )
+                    if syl_urls
+                    else {}
+                )
+                catalog_by_code = await asyncio.to_thread(repo.get_catalog_descriptions)
+                await asyncio.to_thread(
+                    generate_all_exports,
+                    term=resolved_term,
+                    courses=courses,
+                    output_dir=export_dir,
+                    syllabi_by_url=syllabi_by_url,
+                    catalog_by_code=catalog_by_code,
+                )
+                target_path = export_dir / f"{file_prefix}_{_sanitize_term(resolved_term)}.{ext}"
 
     if not target_path or not target_path.exists():
         raise HTTPException(

@@ -9,14 +9,29 @@ from typing import Any
 import uuid
 
 import croniter
+import httpx
 
 from boun_scrape.config import Settings, get_settings
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
-from boun_scrape.domain.models import Course, QuotaRecord, RunStatus, ScrapeRunSummary
+from boun_scrape.domain.models import (
+    Course,
+    DepartmentStatus,
+    QuotaRecord,
+    RunStatus,
+    SchedulerCycleState,
+    SchedulerDaemonState,
+    ScrapeRunSummary,
+    compute_run_status,
+)
 from boun_scrape.feeds.webhooks import WebhookDispatcher
 from boun_scrape.pipeline.delta import compute_deltas
 from boun_scrape.pipeline.exporter import generate_all_exports, prune_old_exports
 from boun_scrape.scraper.client import BounScraperClient
+from boun_scrape.scraper.enrichment import (
+    attach_catalog_hashes,
+    crawl_university_catalog,
+    enrich_courses_with_descriptions_and_syllabi,
+)
 from boun_scrape.scraper.flow import TermScrapeResult, discover_terms, scrape_term_pipeline
 from boun_scrape.scraper.quota import QuotaService, format_course_key
 from boun_scrape.storage.database import DatabaseManager
@@ -46,6 +61,8 @@ class ScrapeScheduler:
         export_dir: str | Path = "exports",
         default_term: str | None = None,
         settings: Settings | None = None,
+        catalog_client: httpx.AsyncClient | None = None,
+        enable_catalog_crawl: bool | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.interval_seconds = interval_seconds
@@ -66,6 +83,12 @@ class ScrapeScheduler:
         else:
             self.client = BounScraperClient(settings=self.settings)
             self._owns_client = True
+        self.catalog_client = catalog_client
+        self._enable_catalog_crawl = (
+            enable_catalog_crawl
+            if enable_catalog_crawl is not None
+            else (catalog_client is not None or self._owns_client)
+        )
 
         self.quota_service = QuotaService(client=self.client, settings=self.settings)
 
@@ -80,9 +103,12 @@ class ScrapeScheduler:
         # Webhook dispatcher
         self.webhook_dispatcher = webhook_dispatcher
 
-        # Internal state guards
-        self._running: bool = False
+        # Explicit lifecycle state machines (daemon & cycle)
+        self._daemon_state: SchedulerDaemonState = SchedulerDaemonState.STOPPED
+        self._cycle_state: SchedulerCycleState = SchedulerCycleState.IDLE
+        self._pending_launch: bool = False
         self._task: asyncio.Task[None] | None = None
+        self._wake_event: asyncio.Event = asyncio.Event()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._cycle_lock = asyncio.Lock()
         self._last_run_summary: ScrapeRunSummary | None = None
@@ -94,12 +120,20 @@ class ScrapeScheduler:
     @property
     def is_running(self) -> bool:
         """Indicate whether the periodic background scheduler loop is currently active."""
-        return self._running and self._task is not None and not self._task.done()
+        return (
+            self._daemon_state == SchedulerDaemonState.RUNNING
+            and self._task is not None
+            and not self._task.done()
+        )
 
     @property
     def is_scraping(self) -> bool:
-        """Indicate whether a scrape cycle is currently executing."""
-        return self._cycle_lock.locked()
+        """Indicate whether a scrape cycle is starting or currently executing."""
+        return (
+            self._pending_launch
+            or self._cycle_state == SchedulerCycleState.SCRAPING
+            or self._cycle_lock.locked()
+        )
 
     def get_status(self) -> dict[str, Any]:
         """Return the current scheduler operational status and metrics."""
@@ -144,9 +178,7 @@ class ScrapeScheduler:
             self.default_term = default_term.strip() if default_term.strip() else None
 
         if self.is_running:
-            if self._task is not None and not self._task.done():
-                self._task.cancel()
-            self._task = asyncio.create_task(self._schedule_loop())
+            self._wake_event.set()
 
     async def _resolve_target_term(self, requested_term: str | None) -> str:
         """Resolve academic term from parameter, default setting, live discovery, or cached terms."""
@@ -178,6 +210,7 @@ class ScrapeScheduler:
         target_departments: list[str] | None,
         skip_already_scraped: bool,
         run_id: str,
+        crawl_catalog: bool = True,
     ) -> tuple[TermScrapeResult, list[CourseDeltaEvent]]:
         """Run portal scraping pipeline and calculate delta events against prior successful term data."""
         self._current_progress = {"completed": 0, "total": 0, "department": None}
@@ -214,6 +247,54 @@ class ScrapeScheduler:
         )
 
         previous_courses = await asyncio.to_thread(self.repository.get_courses_by_term, target_term)
+        prev_by_key = {(c.department, c.course_code, c.section): c for c in previous_courses}
+
+        # Enrich courses with Desc. intermediate links, syllabus PDFs/text, and university catalog descriptions
+        if any(c.desc_url for c in result.courses):
+            existing_syllabi = await asyncio.to_thread(
+                self.repository.get_syllabi_by_urls,
+                None,
+                include_raw_bytes=False,
+            )
+            _, updated_syllabi = await enrich_courses_with_descriptions_and_syllabi(
+                self.client,
+                result.courses,
+                existing_syllabi_by_url=existing_syllabi,
+                previous_courses_by_key=prev_by_key,
+                concurrency=self.settings.max_concurrency,
+            )
+            result.updated_syllabi = updated_syllabi
+
+        should_crawl_catalog = (
+            crawl_catalog
+            and self.settings.scrape_catalog
+            and self._enable_catalog_crawl
+        )
+        existing_catalog = await asyncio.to_thread(self.repository.get_catalog_descriptions)
+        if should_crawl_catalog:
+            catalog_map = await crawl_university_catalog(
+                existing_catalog_by_code=existing_catalog,
+                http_client=self.catalog_client,
+                concurrency=self.settings.catalog_concurrency,
+                timeout=self.settings.request_timeout,
+            )
+            result.catalog_descriptions = [
+                desc
+                for code, desc in catalog_map.items()
+                if code not in existing_catalog
+                or existing_catalog[code].content_hash != desc.content_hash
+                or existing_catalog[code].title != desc.title
+                or existing_catalog[code].en_url != desc.en_url
+                or existing_catalog[code].tr_url != desc.tr_url
+            ]
+        else:
+            catalog_map = existing_catalog
+
+        attach_catalog_hashes(
+            result.courses,
+            catalog_map,
+            previous_courses_by_key=prev_by_key,
+        )
 
         # Collapse quarantine: if a department previously had > 5 courses and now has 0,
         # quarantine it as an upstream anomaly to prevent catastrophic data purge.
@@ -276,32 +357,41 @@ class ScrapeScheduler:
         deltas: list[CourseDeltaEvent],
         run_id: str,
     ) -> None:
-        """Persist departments, failed department statuses, courses, slots, and deltas off the event loop."""
-        def _sync_persist() -> None:
-            self.repository.save_departments(target_term, result.departments)
-            quarantined_set = set(result.quarantined_departments)
-            for failed_dept in result.failed_departments:
-                is_quarantined = failed_dept in quarantined_set
-                self.repository.update_department_scrape_status(
-                    term=target_term,
-                    code=failed_dept,
-                    course_count=None if is_quarantined else 0,
-                    status="FAILED",
-                    error=(
-                        "Quarantined: upstream returned anomalous drop in courses for active department with existing catalog"
-                        if is_quarantined
-                        else "Crawl failed during pipeline execution"
-                    ),
+        """Persist all artifacts of a scrape cycle atomically in a single DB transaction."""
+        quarantined_set = set(result.quarantined_departments)
+        failed_statuses: list[tuple[str, int | None, DepartmentStatus, str | None]] = []
+        for failed_dept in result.failed_departments:
+            if failed_dept in quarantined_set:
+                failed_statuses.append(
+                    (
+                        failed_dept,
+                        None,
+                        DepartmentStatus.QUARANTINED,
+                        "Quarantined: upstream returned anomalous drop in courses for active department with existing catalog",
+                    )
                 )
-            self.repository.save_courses_and_slots(
-                term=target_term,
-                courses=result.courses,
-                scraped_departments=result.succeeded_departments,
-            )
-            if deltas:
-                self.repository.save_deltas(deltas=deltas, run_id=run_id)
+            else:
+                failed_statuses.append(
+                    (
+                        failed_dept,
+                        0,
+                        DepartmentStatus.FAILED,
+                        "Crawl failed during pipeline execution",
+                    )
+                )
 
-        await asyncio.to_thread(_sync_persist)
+        await asyncio.to_thread(
+            self.repository.persist_scrape_cycle,
+            term=target_term,
+            departments=result.departments,
+            failed_statuses=failed_statuses,
+            courses=result.courses,
+            scraped_departments=result.succeeded_departments,
+            syllabi=result.updated_syllabi,
+            catalog_descriptions=result.catalog_descriptions,
+            deltas=deltas,
+            run_id=run_id,
+        )
 
     async def _capture_live_quotas_safe(
         self,
@@ -355,14 +445,29 @@ class ScrapeScheduler:
         dispatch_webhooks: bool,
         run_id: str,
     ) -> None:
-        """Generate static export files in worker thread and trigger downstream webhook notifications."""
+        """Generate static export files from persisted term state and trigger webhooks."""
         if export:
+            persisted_courses = await asyncio.to_thread(
+                self.repository.get_courses_by_term, target_term
+            )
+            export_courses = persisted_courses if persisted_courses else courses
+            syl_urls = list({c.syllabus_url for c in export_courses if c.syllabus_url})
+            syllabi_by_url = (
+                await asyncio.to_thread(
+                    self.repository.get_syllabi_by_urls, syl_urls, include_raw_bytes=True
+                )
+                if syl_urls
+                else {}
+            )
+            catalog_by_code = await asyncio.to_thread(self.repository.get_catalog_descriptions)
             await asyncio.to_thread(
                 generate_all_exports,
                 term=target_term,
-                courses=courses,
+                courses=export_courses,
                 deltas=deltas,
                 output_dir=self.export_dir,
+                syllabi_by_url=syllabi_by_url,
+                catalog_by_code=catalog_by_code,
             )
             logger.info("Scrape %s: exported artifacts to %s", run_id, self.export_dir)
             keep_n = self.settings.export_keep_last_n if self.settings else None
@@ -386,6 +491,7 @@ class ScrapeScheduler:
         target_departments: list[str] | None = None,
         skip_already_scraped: bool = False,
         failed_only: bool = False,
+        crawl_catalog: bool = True,
     ) -> ScrapeRunSummary:
         """Execute a full scrape cycle with delta detection, persistence, exports, and feeds.
 
@@ -398,7 +504,8 @@ class ScrapeScheduler:
                 portal — opt-in, default off).
             target_departments: Optional subset of department codes to scrape.
             skip_already_scraped: If True, skip departments that are already marked COMPLETED.
-            failed_only: If True, only re-scrape departments marked FAILED in the target term.
+            failed_only: If True, only re-scrape departments marked FAILED/QUARANTINED.
+            crawl_catalog: If True and enabled, crawl EN/TR university catalog pages.
 
         Returns:
             ScrapeRunSummary entity containing run metrics.
@@ -407,6 +514,7 @@ class ScrapeScheduler:
             raise ScrapeAlreadyRunningError("A scrape cycle is already in progress.")
 
         async with self._cycle_lock:
+            self._cycle_state = SchedulerCycleState.SCRAPING
             now_utc = datetime.now(timezone.utc)
             run_id = f"run_{int(now_utc.timestamp())}_{uuid.uuid4().hex[:6]}"
             started_at = now_utc.isoformat()
@@ -457,13 +565,14 @@ class ScrapeScheduler:
                     target_departments=effective_target_departments,
                     skip_already_scraped=skip_already_scraped,
                     run_id=run_id,
+                    crawl_catalog=crawl_catalog,
                 )
                 logger.info(
                     "Scrape %s: finished scraping %d courses, %d changes detected",
                     run_id, len(result.courses), len(deltas),
                 )
 
-                # 3. Off-event-loop persistence
+                # 3. Atomic off-event-loop persistence
                 await self._persist_cycle_data(target_term, result, deltas, run_id)
                 logger.info("Scrape %s: persisted courses and deltas", run_id)
 
@@ -471,17 +580,19 @@ class ScrapeScheduler:
                 if capture_quota:
                     await self._capture_live_quotas_safe(target_term, result.courses, run_id)
 
-                # 5. Finalize run metrics
+                # 5. Finalize run metrics using explicit transition authority
                 total_slots = sum(len(c.slots) for c in result.courses)
                 completed_at = datetime.now(timezone.utc).isoformat()
 
-                summary.status = RunStatus.COMPLETED
+                summary.total_departments = len(result.succeeded_departments) + len(result.failed_departments)
+                summary.completed_departments = len(result.succeeded_departments)
+                summary.status = compute_run_status(
+                    summary.total_departments, summary.completed_departments
+                )
                 summary.completed_at = completed_at
                 summary.total_courses = len(result.courses)
                 summary.total_slots = total_slots
                 summary.changes_detected = len(deltas)
-                summary.total_departments = len(result.succeeded_departments) + len(result.failed_departments)
-                summary.completed_departments = len(result.succeeded_departments)
                 await asyncio.to_thread(self.repository.save_scrape_run, summary)
 
                 # 6. Artifact exports & webhook dispatch
@@ -496,8 +607,8 @@ class ScrapeScheduler:
                 )
 
                 logger.info(
-                    "Scrape %s: completed — %d courses, %d slots, %d changes",
-                    run_id, len(result.courses), total_slots, len(deltas),
+                    "Scrape %s: completed (%s) — %d courses, %d slots, %d changes",
+                    run_id, summary.status.value, len(result.courses), total_slots, len(deltas),
                 )
                 self._current_progress = None
                 self._last_run_summary = summary
@@ -528,6 +639,8 @@ class ScrapeScheduler:
                 self._last_run_summary = summary
                 self._last_run_time = datetime.now(timezone.utc)
                 raise
+            finally:
+                self._cycle_state = SchedulerCycleState.IDLE
 
     async def execute_all_terms_cycle(
         self,
@@ -570,6 +683,7 @@ class ScrapeScheduler:
             len(terms), terms, failed_only, skip_already_scraped,
         )
         summaries: list[ScrapeRunSummary] = []
+        catalog_crawled = False
         for t in terms:
             try:
                 if failed_only:
@@ -586,6 +700,7 @@ class ScrapeScheduler:
                         capture_quota=capture_quota,
                         target_departments=failed_depts,
                         failed_only=True,
+                        crawl_catalog=not catalog_crawled,
                     )
                 else:
                     summary = await self.execute_scrape_cycle(
@@ -595,7 +710,9 @@ class ScrapeScheduler:
                         capture_quota=capture_quota,
                         target_departments=target_departments,
                         skip_already_scraped=skip_already_scraped,
+                        crawl_catalog=not catalog_crawled,
                     )
+                catalog_crawled = True
                 summaries.append(summary)
             except Exception:
                 logger.exception(
@@ -624,7 +741,8 @@ class ScrapeScheduler:
 
     async def _schedule_loop(self) -> None:
         """Continuous background execution loop."""
-        while self._running:
+        while self._daemon_state == SchedulerDaemonState.RUNNING:
+            self._wake_event.clear()
             try:
                 delay = self._compute_next_delay()
             except Exception:
@@ -632,11 +750,17 @@ class ScrapeScheduler:
                 delay = max(0.0, float(self.interval_seconds))
 
             try:
-                await asyncio.sleep(delay)
+                await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
+                # Woken cleanly by update_config() — recompute delay before running
+                if self._daemon_state == SchedulerDaemonState.RUNNING:
+                    continue
+                break
+            except TimeoutError:
+                pass
             except asyncio.CancelledError:
                 break
 
-            if not self._running:
+            if self._daemon_state != SchedulerDaemonState.RUNNING:
                 break
 
             try:
@@ -646,17 +770,28 @@ class ScrapeScheduler:
             except ScrapeAlreadyRunningError:
                 logger.info("Scheduled scrape cycle skipped: another cycle is already active")
             except Exception:
-                # Cycle failure is already persisted as a FAILED run by
-                # execute_scrape_cycle; log here so the daemon loop's
-                # continued resilience doesn't hide the error entirely.
                 logger.exception("Scheduled scrape cycle failed")
 
-    def run_in_background(self, coro: Any) -> asyncio.Task[Any]:
-        """Schedule a coroutine as a background task, retaining a strong reference.
+    def trigger_background_cycle(self, coro_factory: Any) -> asyncio.Task[Any]:
+        """Atomically reserve the cycle slot synchronously before spawning a background task."""
+        if self.is_scraping:
+            raise ScrapeAlreadyRunningError("A scrape cycle is already in progress.")
+        self._pending_launch = True
 
-        Without this, asyncio only holds a weak reference to fire-and-forget
-        tasks, making them eligible for garbage collection mid-execution.
-        """
+        async def _guarded() -> Any:
+            try:
+                return await coro_factory()
+            finally:
+                self._pending_launch = False
+
+        try:
+            return self.run_in_background(_guarded())
+        except BaseException:
+            self._pending_launch = False
+            raise
+
+    def run_in_background(self, coro: Any) -> asyncio.Task[Any]:
+        """Schedule a coroutine as a background task, retaining a strong reference."""
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
 
@@ -673,13 +808,15 @@ class ScrapeScheduler:
         if self.is_running and self._task is not None:
             return self._task
 
-        self._running = True
+        self._wake_event.clear()
+        self._daemon_state = SchedulerDaemonState.RUNNING
         self._task = asyncio.create_task(self._schedule_loop())
         return self._task
 
     async def stop(self) -> None:
-        """Gracefully stop the background scheduling daemon."""
-        self._running = False
+        """Gracefully stop the background scheduling daemon and clear transient schedule state."""
+        self._daemon_state = SchedulerDaemonState.STOPPING
+        self._wake_event.set()
         if self._task is not None and not self._task.done():
             self._task.cancel()
             try:
@@ -696,6 +833,11 @@ class ScrapeScheduler:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._background_tasks.clear()
+
+        self._next_run_time = None
+        self._current_progress = None
+        self._pending_launch = False
+        self._daemon_state = SchedulerDaemonState.STOPPED
 
     async def aclose(self) -> None:
         """Clean up background tasks and internal scraper client."""

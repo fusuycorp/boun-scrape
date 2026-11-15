@@ -7,12 +7,12 @@ import time
 from dataclasses import dataclass
 from typing import Self
 
-logger = logging.getLogger(__name__)
-
 from boun_scrape.config import Settings, get_settings
 from boun_scrape.domain.models import QuotaRecord
 from boun_scrape.scraper.client import BounScraperClient
 from boun_scrape.scraper.parser import parse_quota_from_html
+
+logger = logging.getLogger(__name__)
 
 
 def format_course_key(abbr: str, code: str, section: str) -> str:
@@ -83,6 +83,40 @@ class QuotaService:
     def _make_cache_key(self, term: str, abbr: str, code: str, section: str) -> str:
         return f"{term.strip()}:{abbr.strip().upper()}:{code.strip().upper()}:{section.strip()}"
 
+    def _read_fresh_cache_unlocked(self, cache_key: str, now: float) -> list[QuotaRecord] | None:
+        entry = self._cache.get(cache_key)
+        if entry is not None and (now - entry.timestamp) < self.ttl_seconds:
+            self._cache[cache_key] = self._cache.pop(cache_key)
+            return list(entry.records)
+        return None
+
+    async def _acquire_inflight_leader(
+        self, cache_key: str, bypass_cache: bool, now: float
+    ) -> tuple[bool, asyncio.Future[list[QuotaRecord]] | None, list[QuotaRecord] | None]:
+        loop = asyncio.get_running_loop()
+        async with self._lock:
+            if not bypass_cache:
+                cached = self._read_fresh_cache_unlocked(cache_key, now)
+                if cached is not None:
+                    return False, None, cached
+                if cache_key in self._inflight:
+                    return False, self._inflight[cache_key], None
+                fut = loop.create_future()
+                self._inflight[cache_key] = fut
+                return True, fut, None
+            return True, loop.create_future(), None
+
+    def _store_cache_entry_unlocked(self, cache_key: str, records: list[QuotaRecord]) -> None:
+        if (
+            self.max_cache_size
+            and len(self._cache) >= self.max_cache_size
+            and cache_key not in self._cache
+        ):
+            oldest = next(iter(self._cache))
+            del self._cache[oldest]
+        self._cache.pop(cache_key, None)
+        self._cache[cache_key] = _QuotaCacheEntry(timestamp=time.monotonic(), records=records)
+
     async def fetch_quota(
         self,
         term: str,
@@ -91,85 +125,33 @@ class QuotaService:
         section: str,
         bypass_cache: bool = False,
     ) -> list[QuotaRecord]:
-        """Fetch quota records for a specific course section.
-
-        Args:
-            term: Academic term string (e.g. '2024/2025-1').
-            abbr: Department abbreviation (e.g. 'CMPE').
-            code: Course code (e.g. '150' or 'CMPE 150').
-            section: Course section (e.g. '01').
-            bypass_cache: If True, bypass cache and query the registration portal directly.
-
-        Returns:
-            List of QuotaRecord entities parsed from server response.
-        """
+        """Fetch quota records for a specific course section."""
         cache_key = self._make_cache_key(term, abbr, code, section)
         now = time.monotonic()
 
-        if not bypass_cache:
-            async with self._lock:
-                entry = self._cache.get(cache_key)
-                if entry is not None and (now - entry.timestamp) < self.ttl_seconds:
-                    self._cache[cache_key] = self._cache.pop(cache_key)
-                    return list(entry.records)
+        is_leader, fut, cached = await self._acquire_inflight_leader(cache_key, bypass_cache, now)
+        if cached is not None:
+            return cached
+        if not is_leader and fut is not None:
+            return list(await fut)
 
-        loop = asyncio.get_running_loop()
-        async with self._lock:
-            if not bypass_cache:
-                entry = self._cache.get(cache_key)
-                if entry is not None and (now - entry.timestamp) < self.ttl_seconds:
-                    self._cache[cache_key] = self._cache.pop(cache_key)
-                    return list(entry.records)
-
-                if cache_key in self._inflight:
-                    fut = self._inflight[cache_key]
-                    is_leader = False
-                else:
-                    fut = loop.create_future()
-                    self._inflight[cache_key] = fut
-                    is_leader = True
-            else:
-                fut = loop.create_future()
-                is_leader = True
-
-        if not is_leader:
-            records = await fut
-            return list(records)
-
+        assert fut is not None
         try:
-            # Normalize query parameters for quotasearch.asp
             clean_abbr = abbr.strip().upper()
             query_code = re.sub(r"^[A-Z]+\s*", "", code.strip().upper()).strip()
-
             params = {
                 "donem": term.strip(),
                 "abbr": clean_abbr,
                 "code": query_code,
                 "section": section.strip(),
             }
-
             response = await self._client.get(self.quota_url, params=params)
             records = parse_quota_from_html(response.text)
 
             async with self._lock:
-                # Bound cache growth in a long-lived daemon: evict oldest entry once
-                # the cap is exceeded.
-                if (
-                    self.max_cache_size
-                    and len(self._cache) >= self.max_cache_size
-                    and cache_key not in self._cache
-                ):
-                    # dict preserves insertion order (3.7+); pop first inserted (oldest)
-                    oldest = next(iter(self._cache))
-                    del self._cache[oldest]
-                self._cache.pop(cache_key, None)
-                self._cache[cache_key] = _QuotaCacheEntry(
-                    timestamp=time.monotonic(),
-                    records=records,
-                )
+                self._store_cache_entry_unlocked(cache_key, records)
                 if not fut.done():
                     fut.set_result(records)
-
             return records
         except BaseException as exc:
             async with self._lock:

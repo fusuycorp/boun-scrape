@@ -6,12 +6,12 @@ An asynchronous ingestion service for Boğaziçi University (BOUN) course regist
 
 ## What it does
 
-- **Scrapes** course schedules from `registration.bogazici.edu.tr` (an ASP.NET Web Forms site — the scraper drives its ViewState POST flow) and live quota/enrollment data from `registration.boun.edu.tr`.
-- **Detects changes** between consecutive scrapes of the same term using SHA-256 content hashing, and classifies them (course added/removed, instructor changed, room changed, time slot changed, or other metadata modified).
-- **Persists** courses, meeting slots, scrape run history, and change deltas to a single SQLite database.
-- **Serves** everything over a FastAPI REST API — course search, live quota lookups, change feeds, run history, and file exports (JSON/CSV/SQLite).
+- **Scrapes** course schedules from `registration.bogazici.edu.tr` (ASP.NET Web Forms ViewState flow), section description/syllabus links (`pypdf` text extraction + SSRF-safe external PDF fetch), merged EN/TR university course catalog pages from `bogazici.edu.tr`, and live quota/enrollment data from `registration.boun.edu.tr`.
+- **Detects changes** between consecutive scrapes of the same term using SHA-256 content hashing, classifying schedule, instructor, room, syllabus (`SYLLABUS_CHANGED`), and catalog description (`DESCRIPTION_CHANGED`) changes.
+- **Persists** courses, meeting slots, syllabi, merged EN/TR catalog descriptions, quota snapshots, scrape run history (`completed`, `partial`, `failed`), and change deltas to a single SQLite database.
+- **Serves** everything over a FastAPI REST API — course search, course content & hardened syllabus downloads, live quota lookups, change/quota feeds, coverage telemetry, and file exports (JSON/CSV/SQLite/Corpus).
 - **Notifies** external systems of detected changes via HMAC-signed webhooks.
-- **Ships** a Typer CLI (`boun-scrape`) for one-off scrapes, running the API server, running a background scheduling daemon, exporting data, and checking live quota from the terminal.
+- **Ships** a Typer CLI (`boun-scrape`) for one-off scrapes, running the API server, running a background scheduling daemon, exporting data, checking live quota, and importing session cookies (`import-curl`).
 
 The whole backend is a single Python package: `src/boun_scrape/`. There is no separate subprocess pipeline — scraping, parsing, diffing, and persistence all happen in-process using `asyncio` and `httpx`.
 
@@ -98,7 +98,7 @@ boun-scrape quota --abbr CMPE --code 150 --section 01
 
 In development (`ENVIRONMENT` unset or one of `development`/`dev`/`test`/`testing`/`local`), the app auto-generates an ephemeral JWT secret and admin password on startup and logs the generated password so you can log in — no `.env` required to get started.
 
-Scraping is **not** automatic — `boun-scrape scrape` runs once and exits. For periodic scraping, run the daemon explicitly:
+By default (`SCRAPER_AUTO_RUN=true` / `BOUN_AUTO_RUN=true`), `boun-scrape serve` auto-starts the `ScrapeScheduler` periodic daemon during FastAPI `lifespan` startup (disabled only in `test`/`testing` environments or when `SCRAPER_AUTO_RUN=false`). You can also run one-off or standalone daemon processes via CLI:
 
 ```bash
 boun-scrape daemon --interval 3600        # every hour
@@ -116,7 +116,7 @@ docker compose up -d --build
 - Frontend dashboard: `http://localhost:5173`
 - API + OpenAPI docs: `http://localhost:8000/docs`
 
-`docker-compose.yml` runs two services — `backend` (the FastAPI server, via `boun-scrape serve` under uvicorn) and `frontend` (Nginx, serving the built SPA and reverse-proxying `/api` to `backend:8000`). **Neither service runs the scheduler daemon.** The container's default command only serves the API; scraping must be triggered on demand via `POST /api/v1/scraper/trigger`, or by running `boun-scrape daemon` yourself (e.g. as a separate process or container).
+`docker-compose.yml` runs two services — `backend` (the FastAPI server, via `boun-scrape serve` under uvicorn) and `frontend` (Nginx, serving the built SPA and reverse-proxying `/api` to `backend:8000`). Unless `SCRAPER_AUTO_RUN=false` (`BOUN_AUTO_RUN=false`) is configured, the API server starts the `ScrapeScheduler` periodic daemon automatically on boot; you can also trigger runs manually via `POST /api/v1/scraper/trigger` or pause/stop it via `POST /api/v1/scraper/stop-daemon`.
 
 In production, `ENVIRONMENT`, `JWT_SECRET_KEY`, and `ADMIN_PASSWORD_HASH` are required — the app refuses to start without them. Generate values with:
 

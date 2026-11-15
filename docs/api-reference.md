@@ -56,7 +56,16 @@ Query parameters: `term`, `department`, `course_code`, `instructor`, `day` (`M`/
   ```
 
 #### `GET /api/v1/courses/{course_id}`
-No auth required. Returns a single `CourseDTO` by primary key, or `404` if not found.
+No auth required. Returns a single `CourseDTO` by primary key (including `desc_url`, `description_link_url`, `syllabus_url`, `syllabus_hash`, `catalog_hash`, `content_hash`), or `404` if not found.
+
+#### `GET /api/v1/courses/{course_id}/content`
+No auth required. Returns `CourseContentDTO` combining registration links, extracted syllabus text, and merged EN/TR university catalog description text for the course.
+
+#### `GET /api/v1/courses/{course_id}/syllabus`
+No auth required. Rate-limited (60 requests/60s per IP). Supports ETag / HTTP 304 caching. Streams stored syllabus bytes with XSS-hardened headers: non-`application/pdf` content types are coerced to `application/octet-stream`, paired with `Content-Disposition: attachment`, `Content-Security-Policy: sandbox; default-src 'none'`, and `X-Content-Type-Options: nosniff`.
+
+#### `GET /api/v1/catalog/{course_code}`
+No auth required. Returns `CatalogDescriptionDTO` for the normalized course code (merged EN/TR catalog metadata), or `404` if not found.
 
 #### `GET /api/v1/departments`
 No auth required. Optional `term` query param. Returns `list[DepartmentDTO]`: `{ "code": "CMPE", "name": "...", "bolum": "COMPUTER ENGINEERING", "url": "..." }`.
@@ -84,44 +93,52 @@ Body: `{ "items": [{ "term": "...", "abbr": "...", "code": "...", "section": "..
 
 ## Feeds (`routes/feeds.py`)
 
+All feed endpoints are rate-limited (60 requests/60s per IP).
+
 #### `GET /api/v1/feeds/deltas`
 No auth required. Supports weak ETag / HTTP 304 caching.
-Query params: `term`, `run_id`, `after_timestamp` (strictly after ISO timestamp), `since` (greater than or equal to timestamp), `until` (less than or equal to timestamp), `order` (`desc` or `asc`, default `desc`), `limit` (default 100, max 1000). Returns `list[DeltaEventDTO]` (see [scraping-pipeline.md](scraping-pipeline.md#4-change-detection-pipelinedeltapy) for `change_type` values).
+Query params: `term`, `department`, `run_id`, `after_timestamp` (strictly after ISO timestamp), `since` (greater than or equal to timestamp), `until` (less than or equal to timestamp), `order` (`desc` or `asc`, default `desc`), `limit` (default 100, max 1000). Returns `list[DeltaEventDTO]` (see [scraping-pipeline.md](scraping-pipeline.md#4-change-detection-pipelinedeltapy) for `change_type` values).
 
 #### `GET /api/v1/feeds/quota-snapshots`
 No auth required. Supports weak ETag / HTTP 304 caching.
 Query params: `term`, `after_timestamp` (strictly after ISO timestamp), `since` (greater than or equal to timestamp), `until` (less than or equal to timestamp), `order` (`asc` or `desc`, default `asc`), `limit` (default 500, max 5000). Returns `list[QuotaSnapshotDTO]` for incremental forward polling by downstream consumers like `boun-archive`.
 
 #### `GET /api/v1/feeds/runs`
-No auth required. Query params: `term`, `limit` (default 50, max 500). Returns `list[ScrapeRunDTO]` — run history with status, counts, timestamps.
+No auth required. Query params: `term`, `limit` (default 50, max 500). Returns `list[ScrapeRunDTO]` — run history with status (`running`, `completed`, `partial`, `failed`), counts, timestamps.
 
 #### `GET /api/v1/feeds/exports/{term}/{format}`
-No auth required. `format` is one of `json`, `csv`, `sqlite`/`db`. Streams the export artifact for the given term, generating it on demand (from persisted courses) if not already present in `Settings.export_dir`. Returns `404` if no courses exist for the term.
+No auth required. `format` is one of `json`, `csv`, `sqlite`/`db`, `corpus`. Streams the export artifact for the given term, generating it on demand (from persisted courses, scoped syllabi, and catalog descriptions) if not already present in `Settings.export_dir`. Returns `404` if no courses exist for the term.
 
 ## Scraper Control (`routes/scraper.py`)
 
-All endpoints require auth.
+All endpoints require auth (`Depends(get_current_user)`).
 
 #### `POST /api/v1/scraper/trigger`
-Body (`ScrapeTriggerRequest`): `{ "term": null, "export": true, "dispatch_webhooks": true, "background": true }`.
-- If `background: true` (default): starts the cycle via `scheduler.run_in_background()` and returns immediately: `{ "status": "triggered", "message": "...", "term": null }`.
-- If `background: false`: awaits the full cycle and returns a `ScrapeRunDTO`.
+Body (`ScrapeTriggerRequest`): `{ "term": null, "all_terms": false, "export": true, "dispatch_webhooks": true, "background": true, "departments": null, "resume_failed_only": false, "skip_already_scraped": false }`.
+- If `background: true` (default): synchronously reserves the run slot via `scheduler.trigger_background_cycle()` (preventing TOCTOU duplicate starts) and returns immediately: `{ "status": "triggered", "message": "...", "term": null }`.
+- If `background: false`: awaits the full cycle and returns `ScrapeRunDTO` (or `list[ScrapeRunDTO]` summary dict when `all_terms: true`).
 - **409 Conflict** if a cycle is already running.
 
+#### `GET /api/v1/scraper/coverage` & `GET /api/v1/scraper/coverage/master`
+Return per-department scrape status (`PENDING`, `COMPLETED`, `FAILED`, `QUARANTINED`), course counts, and aggregate term/master completion metrics (`TermCoverageSummaryDTO` / `MasterCoverageSummaryDTO`).
+
 #### `GET /api/v1/scraper/status`
-Returns `ScrapeStatusDTO`: `{ "is_running": bool, "is_scraping": bool, "interval_seconds": int, "cron_expression": str|null, "run_count": int, "last_run_time": str|null, "next_run_time": str|null, "last_run_summary": object|null, "current_progress": object|null }`. `is_running` reflects whether the interval/cron background loop is active (only true if `boun-scrape daemon` — or code that calls `scheduler.start()` — is running in this process); `is_scraping` reflects whether a cycle is executing right now, regardless of trigger source. `current_progress` is `{ "completed": int, "total": int, "department": "CMPE" }` while a cycle is running (populated via `scrape_term_pipeline`'s progress callback), or `null` when idle.
+Returns `ScrapeStatusDTO`: `{ "is_running": bool, "is_scraping": bool, "interval_seconds": int, "cron_expression": str|null, "default_term": str|null, "run_count": int, "last_run_time": str|null, "next_run_time": str|null, "last_run_summary": object|null, "current_progress": object|null }`.
+
+#### `GET /api/v1/scraper/schedule` & `POST /api/v1/scraper/schedule`
+Read or update `interval_seconds`, `cron_expression`, and `default_term` (`ScheduleConfigDTO` / `ScheduleConfigRequest`); updating schedule immediately wakes the daemon loop so new timing takes effect.
+
+#### `POST /api/v1/scraper/start-daemon` & `POST /api/v1/scraper/stop-daemon`
+Explicitly start or stop the periodic background scheduler loop (also auto-started on server boot when `SCRAPER_AUTO_RUN=true`).
 
 #### `POST /api/v1/scraper/stop`
-Stops the background interval/cron loop (does **not** cancel an in-flight scrape cycle). Returns `{ "status": "stopped", "message": "..." }`.
+Stops the background daemon loop, clears `next_run_time`, **and cancels any active in-flight scrape cycle task**. Returns `{ "status": "stopped", "message": "..." }`.
 
 #### `GET /api/v1/scraper/logs`
-Query params: `limit` (default 100, max 1000), `level` (minimum level filter), `clear` (bool, default `false` — clears the buffer after reading). Returns `list[LogEntryDTO]` (`{ "timestamp": "...", "level": "INFO", "name": "...", "message": "..." }`) from the in-memory circular log buffer.
+Query params: `limit` (default 100, max 1000), `level` (minimum level filter), `clear` (bool, default `false` — clears the buffer after reading). Returns `list[LogEntryDTO]`.
 
-#### `GET /api/v1/scraper/config`
-Reports whether a session cookie file is currently mounted (never returns the cookie value itself): `{ "cookie_loaded": bool }`.
-
-#### `POST /api/v1/scraper/config`
-Body: `{ "cookies": "ASP.NET_SessionId=..." }`. Overwrites `Settings.cookies_path` with the given string. Returns `{ "status": "ok", "message": "Cookie configuration updated." }`.
+#### `GET /api/v1/scraper/config` & `POST /api/v1/scraper/config`
+`GET` reports `{ "cookie_loaded": bool, "recaptcha_loaded": bool }`. `POST` accepts `{ "cookies": "..." }` (raw cookie string or pasted `curl ...` command extracting both cookies and reCAPTCHA token) and writes atomically.
 
 ---
 

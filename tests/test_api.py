@@ -985,4 +985,200 @@ class TestApiEndpoints:
         assert scheduler.is_running is False
         assert _get_shared_scheduler.cache_info().currsize == 0
 
+    @pytest.mark.asyncio
+    async def test_course_content_syllabus_catalog_and_corpus_endpoints(
+        self, async_client: AsyncClient, seeded_repo: CourseRepository
+    ) -> None:
+        from boun_scrape.domain.dto import CourseFilterParams
+        from boun_scrape.domain.models import CatalogDescription, CourseSyllabus
+
+        courses, _ = seeded_repo.get_courses(CourseFilterParams(term="2024/2025-1", size=10))
+        cmpe150 = next(c for c in courses if c.course_code == "CMPE150")
+        syl_url = "https://registration.bogazici.edu.tr/scripts/instructor/CMPE15001.PDF"
+        cmpe150.desc_url = "https://registration.bogazici.edu.tr/scripts/schedule/coursedescription.asp?course=CMPE150"
+        cmpe150.syllabus_url = syl_url
+        cmpe150.syllabus_hash = "abc123sha"
+        cmpe150.catalog_hash = "cat789sha"
+        seeded_repo.save_courses_and_slots("2024/2025-1", [cmpe150], scraped_departments=["CMPE"])
+        seeded_repo.save_syllabi(
+            [
+                CourseSyllabus(
+                    syllabus_url=syl_url,
+                    content_type="application/pdf",
+                    byte_size=10,
+                    sha256="abc123sha",
+                    raw_content=b"%PDF-hello",
+                    extracted_text="Extracted CMPE150 syllabus text",
+                )
+            ]
+        )
+        seeded_repo.save_catalog_descriptions(
+            [
+                CatalogDescription(
+                    course_code="CMPE150",
+                    display_code="CMPE 150",
+                    title="Introduction to Computing",
+                    en_url="https://bogazici.edu.tr/en/pages/lisans-programlari/527",
+                    en_text="Introduction to programming concepts.",
+                    canonical_text="Introduction to programming concepts.",
+                    content_hash="cat789sha",
+                )
+            ]
+        )
+
+        # 1. Combined content endpoint for boun-archive
+        content_res = await async_client.get(f"/api/v1/courses/{cmpe150.id}/content")
+        assert content_res.status_code == 200
+        cdata = content_res.json()
+        assert cdata["syllabus_url"] == syl_url
+        assert cdata["syllabus_text"] == "Extracted CMPE150 syllabus text"
+        assert cdata["catalog_text"] == "Introduction to programming concepts."
+
+        # 2. Raw syllabus binary endpoint + ETag 304 + 404 when absent
+        syl_res = await async_client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")
+        assert syl_res.status_code == 200
+        assert syl_res.content == b"%PDF-hello"
+        assert syl_res.headers["content-type"] == "application/pdf"
+        etag = syl_res.headers["etag"]
+        syl_304 = await async_client.get(
+            f"/api/v1/courses/{cmpe150.id}/syllabus", headers={"If-None-Match": etag}
+        )
+        assert syl_304.status_code == 304
+
+        math101 = next(c for c in courses if c.course_code == "MATH101")
+        assert (await async_client.get(f"/api/v1/courses/{math101.id}/syllabus")).status_code == 404
+
+        # 3. Catalog endpoint (normalizes space) + 404
+        cat_res = await async_client.get("/api/v1/catalog/CMPE%20150")
+        assert cat_res.status_code == 200
+        assert cat_res.json()["course_code"] == "CMPE150"
+        assert (await async_client.get("/api/v1/catalog/NONE999")).status_code == 404
+
+        # 4. Corpus export feed endpoint
+        corpus_res = await async_client.get("/api/v1/feeds/exports/2024_2025-1/corpus")
+        assert corpus_res.status_code == 200
+        corpus_items = corpus_res.json()
+        cmpe_entry = next(x for x in corpus_items if x["course_code"] == "CMPE150")
+        assert cmpe_entry["syllabus_text"] == "Extracted CMPE150 syllabus text"
+        assert cmpe_entry["catalog_text"] == "Introduction to programming concepts."
+
+    @pytest.mark.asyncio
+    async def test_syllabus_download_xss_hardening_and_shared_scheduler_catalog_wiring(
+        self, async_client: AsyncClient, seeded_repo: CourseRepository
+    ) -> None:
+        from boun_scrape.api.deps import _get_shared_scheduler, cleanup_shared_resources
+        from boun_scrape.domain.dto import CourseFilterParams
+        from boun_scrape.domain.models import CourseSyllabus
+
+        courses, _ = seeded_repo.get_courses(CourseFilterParams(term="2024/2025-1", size=10))
+        cmpe150 = next(c for c in courses if c.course_code == "CMPE150")
+        xss_url = "https://registration.bogazici.edu.tr/scripts/instructor/XSS.html"
+        cmpe150.syllabus_url = xss_url
+        seeded_repo.save_courses_and_slots("2024/2025-1", [cmpe150], scraped_departments=["CMPE"])
+        seeded_repo.save_syllabi(
+            [
+                CourseSyllabus(
+                    syllabus_url=xss_url,
+                    content_type="text/html; charset=utf-8",
+                    byte_size=25,
+                    sha256="xsssha",
+                    raw_content=b"<script>alert(1)</script>",
+                    extracted_text="alert(1)",
+                )
+            ]
+        )
+
+        res = await async_client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("application/octet-stream")
+        assert "attachment" in res.headers["content-disposition"]
+        assert "sandbox" in res.headers["content-security-policy"]
+        assert res.headers["x-content-type-options"] == "nosniff"
+
+        scheduler = _get_shared_scheduler()
+        try:
+            assert scheduler._enable_catalog_crawl is True
+        finally:
+            await cleanup_shared_resources()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_background_trigger_returns_409_without_toctou_and_syllabus_rate_limit(
+        self, test_settings: Settings, seeded_repo: CourseRepository
+    ) -> None:
+        import asyncio
+        from boun_scrape.domain.dto import CourseFilterParams
+        from boun_scrape.domain.models import CourseSyllabus
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        class _SlowScheduler:
+            def __init__(self) -> None:
+                self._is_scraping = False
+                self._pending_launch = False
+                self._tasks: list[asyncio.Task] = []
+
+            @property
+            def is_scraping(self) -> bool:
+                return self._is_scraping or self._pending_launch
+
+            def trigger_background_cycle(self, coro_factory):
+                if self.is_scraping:
+                    raise ScrapeAlreadyRunningError("Already running")
+                self._pending_launch = True
+
+                async def _run():
+                    try:
+                        self._pending_launch = False
+                        self._is_scraping = True
+                        started.set()
+                        await release.wait()
+                    finally:
+                        self._is_scraping = False
+
+                task = asyncio.create_task(_run())
+                self._tasks.append(task)
+                return task
+
+        slow_sched = _SlowScheduler()
+        app = create_app(settings=test_settings)
+        app.state.feeds_rate_limiter.max_requests = 2
+        app.dependency_overrides[get_settings_dep] = lambda: test_settings
+        app.dependency_overrides[get_course_repo_dep] = lambda: seeded_repo
+        app.dependency_overrides[get_scrape_scheduler_dep] = lambda: slow_sched
+        app.dependency_overrides[get_current_user] = lambda: "admin"
+
+        courses, _ = seeded_repo.get_courses(CourseFilterParams(term="2024/2025-1", size=10))
+        cmpe150 = next(c for c in courses if c.course_code == "CMPE150")
+        syl_url = "https://registration.bogazici.edu.tr/scripts/instructor/RL.PDF"
+        cmpe150.syllabus_url = syl_url
+        seeded_repo.save_courses_and_slots("2024/2025-1", [cmpe150], scraped_departments=["CMPE"])
+        seeded_repo.save_syllabi(
+            [
+                CourseSyllabus(
+                    syllabus_url=syl_url,
+                    content_type="application/pdf",
+                    byte_size=4,
+                    sha256="rlsha",
+                    raw_content=b"%PDF",
+                    extracted_text="rl",
+                )
+            ]
+        )
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r1, r2 = await asyncio.gather(
+                client.post("/api/v1/scraper/trigger", json={"background": True}),
+                client.post("/api/v1/scraper/trigger", json={"background": True}),
+            )
+            release.set()
+            if slow_sched._tasks:
+                await asyncio.gather(*slow_sched._tasks)
+            assert sorted([r1.status_code, r2.status_code]) == [200, 409]
+
+            assert (await client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")).status_code == 200
+            assert (await client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")).status_code == 200
+            assert (await client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")).status_code == 429
+
 

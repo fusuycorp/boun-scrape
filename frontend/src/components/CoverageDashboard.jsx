@@ -129,7 +129,8 @@ export default function CoverageDashboard() {
       if (statusFilter === 'ALL') return true;
       if (statusFilter === 'COMPLETED') return dept.status === 'COMPLETED';
       if (statusFilter === 'PENDING') return dept.status === 'PENDING';
-      if (statusFilter === 'FAILED') return dept.status === 'FAILED';
+      if (statusFilter === 'FAILED') return dept.status === 'FAILED' || dept.status === 'QUARANTINED';
+      if (statusFilter === 'QUARANTINED') return dept.status === 'QUARANTINED';
       return true;
     });
   }, [coverageData, search, statusFilter]);
@@ -169,7 +170,7 @@ export default function CoverageDashboard() {
   const totalDepts = coverageData?.total_departments || 0;
   const completedDepts = coverageData?.completed_departments || 0;
   const pendingDepts = coverageData?.pending_departments || 0;
-  const failedDepts = coverageData?.failed_departments || 0;
+  const failedDepts = (coverageData?.failed_departments || 0) + (coverageData?.quarantined_departments || 0);
   const totalCourses = coverageData?.total_courses || 0;
   const percentComplete = coverageData?.percent_complete || 0;
 
@@ -177,7 +178,7 @@ export default function CoverageDashboard() {
   const masterTermsCount = masterData?.total_terms || terms.length || 0;
   const masterTotalDepts = masterData?.total_departments || 0;
   const masterCompletedDepts = masterData?.completed_departments || 0;
-  const masterFailedDepts = masterData?.failed_departments || 0;
+  const masterFailedDepts = (masterData?.failed_departments || 0) + (masterData?.quarantined_departments || 0);
   const masterPendingDepts = masterData?.pending_departments || 0;
   const masterTotalCourses = masterData?.total_courses || 0;
   const masterPercent = masterData?.percent_complete || 0;
@@ -512,7 +513,7 @@ export default function CoverageDashboard() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           {/* Status Filter Buttons */}
           <div style={{ display: 'flex', border: '1px solid var(--border-dim)', background: 'var(--bg-primary)' }}>
-            {['ALL', 'COMPLETED', 'PENDING', 'FAILED'].map((st) => (
+            {['ALL', 'COMPLETED', 'PENDING', 'FAILED', 'QUARANTINED'].map((st) => (
               <button
                 key={st}
                 onClick={() => setStatusFilter(st)}
@@ -614,6 +615,10 @@ export default function CoverageDashboard() {
                       ) : dept.status === 'FAILED' ? (
                         <span className="cyber-badge cyber-badge-pink" style={{ fontSize: '9px' }}>
                           ! FAILED
+                        </span>
+                      ) : dept.status === 'QUARANTINED' ? (
+                        <span className="cyber-badge cyber-badge-pink" style={{ fontSize: '9px' }}>
+                          ! QUARANTINED
                         </span>
                       ) : (
                         <span className="cyber-badge cyber-badge-amber" style={{ fontSize: '9px' }}>

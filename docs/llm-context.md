@@ -38,33 +38,34 @@ boun-scrape/
 ├── src/boun_scrape/
 │   ├── config.py                    # Settings (pydantic-settings): BOUN_-prefixed + unprefixed env aliases
 │   ├── domain/
-│   │   ├── models.py                 # Course, CourseSlot, Department, QuotaRecord, ScrapeRunSummary, RunStatus
+│   │   ├── models.py                 # Course, CourseSlot, CourseSyllabus, CatalogDescription, Department, QuotaRecord, ScrapeRunSummary, RunStatus, DepartmentStatus, SchedulerDaemonState, SchedulerCycleState
 │   │   ├── events.py                 # CourseDeltaEvent, ChangeType, ScrapeEvent
 │   │   └── dto.py                    # Pydantic API DTOs + conversion helpers
 │   ├── scraper/
 │   │   ├── slot_tokenizer.py         # parse_days / parse_hours / parse_rooms / build_slots
-│   │   ├── parser.py                 # BeautifulSoup HTML parsers (ViewState, departments, schedules, quota)
-│   │   ├── client.py                 # BounScraperClient (async httpx, jitter, retry, reCAPTCHA detection)
+│   │   ├── parser.py                 # BeautifulSoup HTML parsers + Turkish Unicode folding (ViewState, departments, schedules, quota, desc/catalog)
+│   │   ├── client.py                 # BounScraperClient (async httpx, jitter, retry, reCAPTCHA/session detection)
+│   │   ├── enrichment.py             # Desc./syllabus download (SSRF + size caps, pypdf) + EN/TR catalog crawler
 │   │   ├── quota.py                  # QuotaService (TTL-cached live quota fetch)
 │   │   └── flow.py                   # discover_terms, fetch_departments, scrape_term_pipeline
 │   ├── storage/
-│   │   ├── database.py               # DatabaseManager (SQLite conn/PRAGMAs/schema)
-│   │   └── repository.py             # CourseRepository (all persistence queries)
+│   │   ├── database.py               # DatabaseManager (SQLite conn/PRAGMAs/schema/migrations)
+│   │   └── repository.py             # CourseRepository (atomic cycle persistence + queries)
 │   ├── pipeline/
 │   │   ├── delta.py                  # compute_course_hash, compute_deltas (SHA-256 diffing)
-│   │   └── exporter.py               # export_courses_json/csv/sqlite (atomic writes)
+│   │   └── exporter.py               # JSON/CSV/SQLite/corpus exports + export_single_term / export_all_terms
 │   ├── feeds/
 │   │   └── webhooks.py               # WebhookDispatcher (HMAC-SHA256 signed delivery)
 │   ├── scheduler/
-│   │   └── runner.py                 # ScrapeScheduler (execute_scrape_cycle, interval/cron loop)
+│   │   └── runner.py                 # ScrapeScheduler (execute_scrape_cycle, trigger_background_cycle, interval/cron loop)
 │   ├── api/
-│   │   ├── app.py                    # create_app() factory
+│   │   ├── app.py                    # create_app() factory + lifespan (auto-starts scheduler when SCRAPER_AUTO_RUN=true)
 │   │   ├── auth.py                   # Hand-rolled JWT (HS256) + bcrypt password verification
 │   │   ├── rate_limit.py             # Per-IP sliding window RateLimiter
 │   │   ├── deps.py                   # DI providers
 │   │   └── routes/                   # auth.py, courses.py, quota.py, feeds.py, scraper.py — all under /api/v1
 │   └── cli/
-│       └── app.py                    # Typer CLI: scrape, serve, daemon, export, quota
+│       └── app.py                    # Typer CLI: scrape, serve, daemon, export, quota, import-curl
 │
 └── frontend/                        # React 19 SPA
     ├── Dockerfile                    # Multi-stage build (node -> nginx:alpine)
@@ -95,7 +96,17 @@ Every field in `Settings` (`src/boun_scrape/config.py`) accepts **both** a `BOUN
 | `BASE_URL` | `https://registration.bogazici.edu.tr` | Schedule scraping target. |
 | `QUOTA_URL` | `https://registration.boun.edu.tr` | Live quota target. |
 | `COOKIES_PATH` | `cookies.txt` | Session cookie file for the scraper client. |
+| `RECAPTCHA_TOKEN_PATH` | `recaptcha_token.txt` | Mounted reCAPTCHA token path extracted via `import-curl`. |
 | `MAX_CONCURRENCY` | `10` | `asyncio.Semaphore` bound for concurrent department scraping. |
+| `SCRAPE_CATALOG` | `True` | Crawl `bogazici.edu.tr` EN/TR course catalogs (`BOUN_SCRAPE_CATALOG`). |
+| `CATALOG_CONCURRENCY` | `5` | Concurrency bound for catalog department fetches. |
+| `SCRAPER_AUTO_RUN` / `BOUN_AUTO_RUN` | `True` | Auto-start `ScrapeScheduler` daemon on FastAPI startup outside `test`/`testing`. |
+| `SCRAPER_INTERVAL` | `21600` | Default interval (seconds) between daemon runs. |
+| `SCRAPER_CRON` | `None` | Optional cron schedule override for daemon runs. |
+| `DEFAULT_TERM` | `None` | Optional pinned term (discovers live terms when `None`). |
+| `EXPORT_KEEP_LAST_N` | `None` | Retention cap per term for old exports (`prune_old_exports`). |
+| `WEBHOOK_URLS` | `[]` | Outbound webhook target URLs. |
+| `QUOTA_RETENTION_DAYS` | `30` | Retention window for `quota_snapshots` pruning. |
 | `REQUEST_TIMEOUT` | `15.0` | httpx request timeout (seconds). |
 | `MIN_JITTER` / `MAX_JITTER` | `0.05` / `0.2` | Randomized delay range before each request. |
 | `JWT_SECRET_KEY` | `None` | **No hardcoded default.** Required outside dev environments — app fails to start without it. |
@@ -180,7 +191,7 @@ docker compose up -d --build
 ```
 - Frontend: `http://localhost:5173`
 - API + OpenAPI docs: `http://localhost:8000/docs`
-- Note: this does **not** start the scheduler daemon — only `serve` (the API). Scraping must be triggered via `POST /api/v1/scraper/trigger`, or by running `boun-scrape daemon` as a separate process.
+- Note: `backend` auto-starts the scheduler daemon on boot unless `SCRAPER_AUTO_RUN=false` (`BOUN_AUTO_RUN=false`) is set. Runs can also be triggered via `POST /api/v1/scraper/trigger`, or paused via `POST /api/v1/scraper/stop-daemon`.
 
 ### Tests
 ```bash

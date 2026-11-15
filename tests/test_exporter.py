@@ -7,9 +7,10 @@ from pathlib import Path
 import pytest
 
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
-from boun_scrape.domain.models import Course, CourseSlot
+from boun_scrape.domain.models import CatalogDescription, Course, CourseSlot, CourseSyllabus
 from boun_scrape.pipeline.exporter import (
     CSV_FIELDNAMES,
+    export_corpus_json,
     export_courses_csv,
     export_courses_json,
     export_courses_sqlite,
@@ -459,5 +460,58 @@ class TestExportAllTerms:
         assert (out_dir / "courses_1985_1986-1.csv").exists()
         assert (out_dir / "courses_1985_1986-1.db").exists()
         assert (out_dir / "courses_2024_2025-1.json").exists()
+        assert (out_dir / "corpus_2024_2025-1.json").exists()
+
+    def test_export_corpus_json_and_sqlite_include_syllabi_and_catalog(
+        self, tmp_path: Path, sample_courses: list[Course]
+    ) -> None:
+        sample_courses[0].desc_url = "https://registration.bogazici.edu.tr/scripts/schedule/coursedescription.asp?course=CMPE150"
+        sample_courses[0].syllabus_url = "https://registration.bogazici.edu.tr/scripts/instructor/CMPE15001.PDF"
+        sample_courses[0].syllabus_hash = "syl123"
+        sample_courses[0].catalog_hash = "cat123"
+
+        syllabi = {
+            sample_courses[0].syllabus_url: CourseSyllabus(
+                syllabus_url=sample_courses[0].syllabus_url,
+                content_type="application/pdf",
+                byte_size=12,
+                sha256="syl123",
+                raw_content=b"%PDF-test",
+                extracted_text="Python programming fundamentals",
+            )
+        }
+        catalog = {
+            "CMPE150": CatalogDescription(
+                course_code="CMPE150",
+                display_code="CMPE 150",
+                title="Introduction to Computing",
+                en_url="https://bogazici.edu.tr/en/pages/lisans-programlari/527",
+                en_text="Algorithmic thinking and Python.",
+                canonical_text="Algorithmic thinking and Python.",
+                content_hash="cat123",
+            )
+        }
+
+        results = generate_all_exports(
+            term="2024/2025-1",
+            courses=sample_courses,
+            output_dir=tmp_path,
+            syllabi_by_url=syllabi,
+            catalog_by_code=catalog,
+        )
+        corpus_data = json.loads(results["corpus"].read_text(encoding="utf-8"))
+        assert len(corpus_data) == 2
+        assert corpus_data[0]["syllabus_text"] == "Python programming fundamentals"
+        assert corpus_data[0]["catalog_text"] == "Algorithmic thinking and Python."
+        assert corpus_data[0]["syllabus_hash"] == "syl123"
+
+        conn = sqlite3.connect(str(results["sqlite"]))
+        try:
+            syl_count = conn.execute("SELECT COUNT(*) FROM course_syllabi").fetchone()[0]
+            cat_count = conn.execute("SELECT COUNT(*) FROM course_catalog_descriptions").fetchone()[0]
+            assert syl_count == 1
+            assert cat_count == 1
+        finally:
+            conn.close()
 
 

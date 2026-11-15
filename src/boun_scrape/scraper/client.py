@@ -3,7 +3,6 @@
 import asyncio
 from datetime import datetime, timezone
 import email.utils
-import os
 import random
 import shlex
 from pathlib import Path
@@ -55,47 +54,39 @@ class SessionExpiredError(BounError):
     """Raised when authentication session or cookies are expired."""
 
 
+def _parse_cookie_line(line: str, cookies: dict[str, str]) -> None:
+    """Parse a single cookie line (Netscape tab, semicolon header, or key=value)."""
+    cleaned = line.strip()
+    if not cleaned:
+        return
+    if cleaned.startswith("#HttpOnly_"):
+        cleaned = cleaned[len("#HttpOnly_") :]
+    elif cleaned.startswith("#"):
+        return
+
+    parts = cleaned.split("\t")
+    if len(parts) >= 7:
+        name, value = parts[5].strip(), parts[6].strip()
+        if name:
+            cookies[name] = value
+        return
+
+    items = cleaned.split(";") if ";" in cleaned else (cleaned,)
+    for item in items:
+        if "=" not in item:
+            continue
+        k, v = item.strip().split("=", 1)
+        if k.strip():
+            cookies[k.strip()] = v.strip()
+
+
 def parse_cookie_text(content: str) -> dict[str, str]:
     """Parse cookies from Netscape format, curl exports, or key=value lines."""
     cookies: dict[str, str] = {}
     if not content:
         return cookies
-
     for line in content.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-
-        # Handle Netscape HTTP Cookie file format
-        if line.startswith("#HttpOnly_"):
-            line = line[len("#HttpOnly_") :]
-        elif line.startswith("#"):
-            continue
-
-        parts = line.split("\t")
-        if len(parts) >= 7:
-            # Domain, flag, path, secure, expiration, name, value
-            name = parts[5].strip()
-            value = parts[6].strip()
-            if name:
-                cookies[name] = value
-            continue
-
-        # Handle semicolon separated key=val strings (e.g. cookie header)
-        if ";" in line:
-            for item in line.split(";"):
-                if "=" in item:
-                    k, v = item.strip().split("=", 1)
-                    if k.strip():
-                        cookies[k.strip()] = v.strip()
-            continue
-
-        # Handle single key=val per line
-        if "=" in line:
-            k, v = line.split("=", 1)
-            if k.strip():
-                cookies[k.strip()] = v.strip()
-
+        _parse_cookie_line(line, cookies)
     return cookies
 
 
@@ -327,6 +318,17 @@ class BounScraperClient:
     def _process_response(self, response: httpx.Response) -> httpx.Response:
         """Validate response encoding and inspect for security challenges."""
         ctype = response.headers.get("content-type", "").lower()
+        if any(
+            b in ctype
+            for b in (
+                "application/pdf",
+                "application/octet-stream",
+                "application/msword",
+                "application/vnd.",
+                "image/",
+            )
+        ):
+            return response
         if "charset" not in ctype:
             response.encoding = "windows-1254"
         text = response.text
@@ -372,48 +374,69 @@ class BounScraperClient:
             return url
         return url
 
-    async def get(
+    def _validate_http_status(
+        self, response: httpx.Response, url: str, method: str, *, allow_304: bool
+    ) -> httpx.Response:
+        """Check status codes, session redirects, and decoding for one HTTP response."""
+        if allow_304 and response.status_code == 304:
+            return response
+        if response.is_redirect or 300 <= response.status_code < 400:
+            location = response.headers.get("Location", "")
+            if any(m in location.lower() for m in ("login", "auth", "giris", "maintenance", "default.asp")):
+                raise SessionExpiredError(
+                    f"Upstream portal redirected to login/maintenance: '{location}' (session expired or portal unavailable)"
+                )
+            raise BounHttpError(
+                f"Unexpected redirect from portal to '{location}' (HTTP {response.status_code})",
+                status_code=response.status_code,
+            )
+        if response.status_code >= 500:
+            raise BounHttpError(
+                f"Server error {response.status_code} {method}ing {url}",
+                status_code=response.status_code,
+                retry_after=_parse_retry_after(response.headers.get("Retry-After")),
+            )
+        if response.status_code >= 400:
+            raise BounHttpError(
+                f"HTTP {response.status_code} error {method}ing {url}",
+                status_code=response.status_code,
+                retry_after=_parse_retry_after(response.headers.get("Retry-After")),
+            )
+        return self._process_response(response)
+
+    def _compute_retry_backoff(self, err: Exception, attempt: int) -> float:
+        """Compute bounded retry backoff delay in seconds."""
+        if isinstance(err, BounHttpError) and err.retry_after is not None:
+            return _cap_retry_after(err.retry_after)
+        if self.retry_backoff_base <= 0.0:
+            return 0.0
+        return (2 ** (attempt - 1)) * self.retry_backoff_base + random.uniform(0.05, 0.2)
+
+    async def _request_with_retries(
         self,
+        method: str,
         url: str,
         *,
+        data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         retries: int | None = None,
+        allow_304: bool = False,
     ) -> httpx.Response:
-        """Perform a GET request with jitter, retries, and encoding handling."""
+        """Execute GET/POST request with jitter, status validation, and bounded exponential backoff."""
         target_url = self._validate_url(url)
         last_exception: Exception | None = None
         effective_retries = retries if retries is not None else self.max_retries
+        action_verb = "request" if method == "GET" else "post"
 
         for attempt in range(1, effective_retries + 1):
             await self._apply_jitter()
             try:
-                response = await self._client.get(target_url, params=params, headers=headers)
-                if response.is_redirect or 300 <= response.status_code < 400:
-                    location = response.headers.get("Location", "")
-                    if any(m in location.lower() for m in ("login", "auth", "giris", "maintenance", "default.asp")):
-                        raise SessionExpiredError(
-                            f"Upstream portal redirected to login/maintenance: '{location}' (session expired or portal unavailable)"
-                        )
-                    raise BounHttpError(
-                        f"Unexpected redirect from portal to '{location}' (HTTP {response.status_code})",
-                        status_code=response.status_code,
-                    )
-                if response.status_code >= 500:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    raise BounHttpError(
-                        f"Server error {response.status_code} requesting {url}",
-                        status_code=response.status_code,
-                        retry_after=retry_after,
-                    )
-                if response.status_code >= 400:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    raise BounHttpError(
-                        f"HTTP {response.status_code} error requesting {url}",
-                        status_code=response.status_code,
-                        retry_after=retry_after,
-                    )
-                return self._process_response(response)
+                if method == "GET":
+                    response = await self._client.get(target_url, params=params, headers=headers)
+                else:
+                    response = await self._client.post(target_url, data=data, params=params, headers=headers)
+                return self._validate_http_status(response, url, action_verb, allow_304=allow_304)
             except (RecaptchaBlockedError, SessionExpiredError):
                 raise
             except (httpx.TransportError, httpx.TimeoutException, BounHttpError) as err:
@@ -425,23 +448,30 @@ class BounScraperClient:
                 ):
                     raise
                 last_exception = err
-                if attempt < effective_retries:
-                    if isinstance(err, BounHttpError) and err.retry_after is not None:
-                        backoff = _cap_retry_after(err.retry_after)
-                    elif self.retry_backoff_base <= 0.0:
-                        backoff = 0.0
-                    else:
-                        backoff = (2 ** (attempt - 1)) * self.retry_backoff_base + random.uniform(0.05, 0.2)
-                    if backoff > 0.0:
-                        await asyncio.sleep(backoff)
-                else:
+                if attempt >= effective_retries:
                     break
+                backoff = self._compute_retry_backoff(err, attempt)
+                if backoff > 0.0:
+                    await asyncio.sleep(backoff)
 
         if isinstance(last_exception, BounHttpError):
             raise last_exception
         raise BounHttpError(
-            f"Failed GET request to {url} after {effective_retries} attempts: {last_exception}"
+            f"Failed {method} request to {url} after {effective_retries} attempts: {last_exception}"
         ) from last_exception
+
+    async def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        retries: int | None = None,
+    ) -> httpx.Response:
+        """Perform a GET request with jitter, retries, and encoding handling."""
+        return await self._request_with_retries(
+            "GET", url, params=params, headers=headers, retries=retries, allow_304=True
+        )
 
     async def post(
         self,
@@ -453,66 +483,6 @@ class BounScraperClient:
         retries: int | None = None,
     ) -> httpx.Response:
         """Perform a POST request with jitter, retries, and encoding handling."""
-        target_url = self._validate_url(url)
-        last_exception: Exception | None = None
-        effective_retries = retries if retries is not None else self.max_retries
-
-        for attempt in range(1, effective_retries + 1):
-            await self._apply_jitter()
-            try:
-                response = await self._client.post(
-                    target_url, data=data, params=params, headers=headers
-                )
-                if response.is_redirect or 300 <= response.status_code < 400:
-                    location = response.headers.get("Location", "")
-                    if any(m in location.lower() for m in ("login", "auth", "giris", "maintenance", "default.asp")):
-                        raise SessionExpiredError(
-                            f"Upstream portal redirected to login/maintenance: '{location}' (session expired or portal unavailable)"
-                        )
-                    raise BounHttpError(
-                        f"Unexpected redirect from portal to '{location}' (HTTP {response.status_code})",
-                        status_code=response.status_code,
-                    )
-                if response.status_code >= 500:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    raise BounHttpError(
-                        f"Server error {response.status_code} posting to {url}",
-                        status_code=response.status_code,
-                        retry_after=retry_after,
-                    )
-                if response.status_code >= 400:
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    raise BounHttpError(
-                        f"HTTP {response.status_code} error posting to {url}",
-                        status_code=response.status_code,
-                        retry_after=retry_after,
-                    )
-                return self._process_response(response)
-            except (RecaptchaBlockedError, SessionExpiredError):
-                raise
-            except (httpx.TransportError, httpx.TimeoutException, BounHttpError) as err:
-                if (
-                    isinstance(err, BounHttpError)
-                    and err.status_code is not None
-                    and err.status_code < 500
-                    and err.status_code != 429
-                ):
-                    raise
-                last_exception = err
-                if attempt < effective_retries:
-                    if isinstance(err, BounHttpError) and err.retry_after is not None:
-                        backoff = _cap_retry_after(err.retry_after)
-                    elif self.retry_backoff_base <= 0.0:
-                        backoff = 0.0
-                    else:
-                        backoff = (2 ** (attempt - 1)) * self.retry_backoff_base + random.uniform(0.05, 0.2)
-                    if backoff > 0.0:
-                        await asyncio.sleep(backoff)
-                else:
-                    break
-
-        if isinstance(last_exception, BounHttpError):
-            raise last_exception
-        raise BounHttpError(
-            f"Failed POST request to {url} after {effective_retries} attempts: {last_exception}"
-        ) from last_exception
+        return await self._request_with_retries(
+            "POST", url, data=data, params=params, headers=headers, retries=retries
+        )

@@ -23,7 +23,13 @@ async def test_scraper_routes_require_auth(app) -> None:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.post("/api/v1/scraper/trigger", json={})).status_code == 401
+        assert (await client.get("/api/v1/scraper/coverage")).status_code == 401
+        assert (await client.get("/api/v1/scraper/coverage/master")).status_code == 401
         assert (await client.get("/api/v1/scraper/status")).status_code == 401
+        assert (await client.get("/api/v1/scraper/schedule")).status_code == 401
+        assert (await client.post("/api/v1/scraper/schedule", json={})).status_code == 401
+        assert (await client.post("/api/v1/scraper/start-daemon")).status_code == 401
+        assert (await client.post("/api/v1/scraper/stop-daemon")).status_code == 401
         assert (await client.post("/api/v1/scraper/stop")).status_code == 401
         assert (await client.get("/api/v1/scraper/logs")).status_code == 401
         assert (await client.get("/api/v1/scraper/config")).status_code == 401

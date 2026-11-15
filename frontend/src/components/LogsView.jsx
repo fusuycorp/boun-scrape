@@ -1002,8 +1002,8 @@ export default function LogsView() {
                                       </thead>
                                       <tbody>
                                         {runCoverageDetails[run.term].departments.map((dept) => {
-                                          const isFailed = dept.status === 'FAILED';
-                                          const isSuccess = dept.status === 'SUCCESS';
+                                          const isFailed = dept.status === 'FAILED' || dept.status === 'QUARANTINED';
+                                          const isSuccess = dept.status === 'COMPLETED' || dept.status === 'SUCCESS';
 
                                           return (
                                             <tr key={dept.code} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>

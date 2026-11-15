@@ -6,9 +6,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
 from boun_scrape.domain.models import (
+    CatalogDescription,
     Course,
     CourseSlot,
+    CourseSyllabus,
     Department,
+    DepartmentStatus,
     QuotaRecord,
     QuotaSnapshot,
     RunStatus,
@@ -51,6 +54,12 @@ class CourseDTO(BaseModel):
     departments: str = ""
     slots: list[CourseSlotDTO] = Field(default_factory=list)
     raw_code: str | None = None
+    desc_url: str = ""
+    description_link_url: str = ""
+    syllabus_url: str = ""
+    syllabus_hash: str = ""
+    catalog_hash: str = ""
+    has_syllabus: bool = False
 
     @model_validator(mode="after")
     def _sync_instructors(self) -> "CourseDTO":
@@ -58,7 +67,48 @@ class CourseDTO(BaseModel):
             self.instructors = [s.strip() for s in self.instructor.split(",") if s.strip()]
         elif self.instructors and not self.instructor:
             self.instructor = ", ".join(self.instructors)
+        if not self.has_syllabus and (self.syllabus_url or self.syllabus_hash):
+            self.has_syllabus = True
         return self
+
+
+class CatalogDescriptionDTO(BaseModel):
+    """Merged EN/TR university catalog description for a course code."""
+
+    course_code: str
+    display_code: str = ""
+    title: str = ""
+    en_url: str = ""
+    tr_url: str = ""
+    en_text: str = ""
+    tr_text: str = ""
+    canonical_text: str = ""
+    content_hash: str = ""
+    updated_at: str | None = None
+
+
+class CourseContentDTO(BaseModel):
+    """Combined links, extracted syllabus text, and catalog description for boun-archive."""
+
+    course_id: int | None = None
+    term: str
+    department: str
+    course_code: str
+    section: str
+    course_name: str
+    desc_url: str = ""
+    description_link_url: str = ""
+    syllabus_url: str = ""
+    syllabus_hash: str = ""
+    syllabus_content_type: str = ""
+    syllabus_text: str = ""
+    syllabus_fetched_at: str | None = None
+    catalog_en_url: str = ""
+    catalog_tr_url: str = ""
+    catalog_en_text: str = ""
+    catalog_tr_text: str = ""
+    catalog_text: str = ""
+    catalog_hash: str = ""
 
 
 class DepartmentDTO(BaseModel):
@@ -197,7 +247,7 @@ class DepartmentCoverageItemDTO(BaseModel):
     term: str
     course_count: int = 0
     last_scraped_at: str | None = None
-    status: str = "PENDING"
+    status: DepartmentStatus = DepartmentStatus.PENDING
     error_message: str | None = None
     cached_at: str | None = None
 
@@ -210,6 +260,7 @@ class TermCoverageSummaryDTO(BaseModel):
     completed_departments: int = 0
     pending_departments: int = 0
     failed_departments: int = 0
+    quarantined_departments: int = 0
     total_courses: int = 0
     percent_complete: float = 0.0
     last_scraped_at: str | None = None
@@ -224,6 +275,7 @@ class MasterCoverageSummaryDTO(BaseModel):
     completed_departments: int = 0
     pending_departments: int = 0
     failed_departments: int = 0
+    quarantined_departments: int = 0
     total_courses: int = 0
     percent_complete: float = 0.0
     terms: list[TermCoverageSummaryDTO] = []
@@ -336,6 +388,57 @@ def course_to_dto(course: Course) -> CourseDTO:
         departments=course.departments,
         slots=[course_slot_to_dto(s) for s in course.slots],
         raw_code=course.raw_code,
+        desc_url=course.desc_url,
+        description_link_url=course.description_link_url,
+        syllabus_url=course.syllabus_url,
+        syllabus_hash=course.syllabus_hash,
+        catalog_hash=course.catalog_hash,
+        has_syllabus=bool(course.syllabus_url or course.syllabus_hash),
+    )
+
+
+def catalog_to_dto(cat: CatalogDescription) -> CatalogDescriptionDTO:
+    """Convert CatalogDescription domain model to CatalogDescriptionDTO."""
+    return CatalogDescriptionDTO(
+        course_code=cat.course_code,
+        display_code=cat.display_code,
+        title=cat.title,
+        en_url=cat.en_url,
+        tr_url=cat.tr_url,
+        en_text=cat.en_text,
+        tr_text=cat.tr_text,
+        canonical_text=cat.canonical_text,
+        content_hash=cat.content_hash,
+        updated_at=cat.updated_at,
+    )
+
+
+def course_content_to_dto(
+    course: Course,
+    syllabus: CourseSyllabus | None = None,
+    catalog: CatalogDescription | None = None,
+) -> CourseContentDTO:
+    """Assemble CourseContentDTO combining course links, extracted syllabus, and catalog description."""
+    return CourseContentDTO(
+        course_id=course.id,
+        term=course.term,
+        department=course.department,
+        course_code=course.course_code,
+        section=course.section,
+        course_name=course.course_name,
+        desc_url=course.desc_url,
+        description_link_url=course.description_link_url,
+        syllabus_url=course.syllabus_url,
+        syllabus_hash=course.syllabus_hash or (syllabus.sha256 if syllabus else ""),
+        syllabus_content_type=syllabus.content_type if syllabus else "",
+        syllabus_text=syllabus.extracted_text if syllabus else "",
+        syllabus_fetched_at=syllabus.fetched_at if syllabus else None,
+        catalog_en_url=catalog.en_url if catalog else "",
+        catalog_tr_url=catalog.tr_url if catalog else "",
+        catalog_en_text=catalog.en_text if catalog else "",
+        catalog_tr_text=catalog.tr_text if catalog else "",
+        catalog_text=catalog.canonical_text if catalog else "",
+        catalog_hash=course.catalog_hash or (catalog.content_hash if catalog else ""),
     )
 
 

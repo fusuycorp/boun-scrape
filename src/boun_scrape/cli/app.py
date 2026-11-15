@@ -9,16 +9,12 @@ from typing import Annotated
 import typer
 import uvicorn
 
-from boun_scrape.config import Settings, get_settings
+from boun_scrape.config import get_settings
 from boun_scrape.domain.models import RunStatus
 from boun_scrape.feeds.webhooks import WebhookDispatcher
 from boun_scrape.pipeline.exporter import (
-    _sanitize_term,
     export_all_terms,
-    export_courses_csv,
-    export_courses_json,
-    export_courses_sqlite,
-    generate_all_exports,
+    export_single_term,
 )
 from boun_scrape.scheduler.runner import ScrapeScheduler
 from boun_scrape.scraper.client import BounScraperClient, parse_curl_command
@@ -80,6 +76,7 @@ def scrape_command(
         webhook_dispatcher=dispatcher,
         export_dir=cfg.export_dir,
         settings=cfg,
+        enable_catalog_crawl=cfg.scrape_catalog,
     )
 
     typer.secho("Initiating scraping cycle...", fg=typer.colors.CYAN)
@@ -126,6 +123,7 @@ def scrape_command(
                     raise typer.Exit(code=1)
         finally:
             await scheduler.aclose()
+            await client.aclose()
 
     asyncio.run(_run())
 
@@ -193,6 +191,7 @@ def daemon_command(
         export_dir=cfg.export_dir,
         default_term=term,
         settings=cfg,
+        enable_catalog_crawl=cfg.scrape_catalog,
     )
 
     typer.secho(
@@ -220,11 +219,26 @@ def daemon_command(
         finally:
             typer.secho("\nShutting down scheduler daemon...", fg=typer.colors.YELLOW)
             await scheduler.aclose()
+            await client.aclose()
 
     try:
         asyncio.run(_daemon_loop())
     except KeyboardInterrupt:
         typer.secho("\nScheduler daemon stopped.", fg=typer.colors.YELLOW)
+
+
+def _echo_exported_artifacts(
+    exported_artifacts: dict[str, Path], fmt: str, out_path: Path
+) -> None:
+    """Print exported single-term artifact summary consistently."""
+    labels = {"json": "JSON", "csv": "CSV", "sqlite": "SQLite", "db": "SQLite", "corpus": "Corpus"}
+    if fmt == "all":
+        typer.secho(f"Exported all artifacts to {out_path}:", fg=typer.colors.GREEN, bold=True)
+        for key, p in exported_artifacts.items():
+            typer.echo(f"  - {labels.get(key, key.upper())}: {p}")
+        return
+    for key, p in exported_artifacts.items():
+        typer.secho(f"Exported {labels.get(key, key.upper())}: {p}", fg=typer.colors.GREEN)
 
 
 @app.command(name="export")
@@ -239,7 +253,7 @@ def export_command(
     ] = False,
     format: Annotated[
         str,
-        typer.Option("--format", "-f", help="Export format: json, csv, sqlite, or all"),
+        typer.Option("--format", "-f", help="Export format: json, csv, sqlite, corpus, or all"),
     ] = "all",
     output_dir: Annotated[
         str,
@@ -283,36 +297,20 @@ def export_command(
         return
 
     assert term is not None
-    courses = repo.get_courses_by_term(term)
-    if not courses:
+    try:
+        exported_artifacts = export_single_term(repo=repo, term=term, output_dir=out_path, format=fmt)
+    except ValueError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED)
+        raise typer.Exit(code=1)
+
+    if not exported_artifacts:
         typer.secho(
             f"No courses found in database for term '{term}'. Run `boun-scrape scrape --term {term}` first.",
             fg=typer.colors.RED,
         )
         raise typer.Exit(code=1)
 
-    safe_term = _sanitize_term(term)
-
-    if fmt == "json":
-        p = export_courses_json(courses, out_path / f"courses_{safe_term}.json")
-        typer.secho(f"Exported JSON: {p}", fg=typer.colors.GREEN)
-    elif fmt == "csv":
-        p = export_courses_csv(courses, out_path / f"courses_{safe_term}.csv")
-        typer.secho(f"Exported CSV: {p}", fg=typer.colors.GREEN)
-    elif fmt in ("sqlite", "db"):
-        p = export_courses_sqlite(term, courses, out_path / f"courses_{safe_term}.db")
-        typer.secho(f"Exported SQLite: {p}", fg=typer.colors.GREEN)
-    elif fmt == "all":
-        exported_artifacts = generate_all_exports(term=term, courses=courses, output_dir=out_path)
-        typer.secho("Exported all artifacts:", fg=typer.colors.GREEN, bold=True)
-        for key, p in exported_artifacts.items():
-            typer.echo(f"  - {key.upper()}: {p}")
-    else:
-        typer.secho(
-            f"Invalid format '{format}'. Supported formats: json, csv, sqlite, all",
-            fg=typer.colors.RED,
-        )
-        raise typer.Exit(code=1)
+    _echo_exported_artifacts(exported_artifacts, fmt, out_path)
 
 
 @app.command(name="quota")
@@ -373,6 +371,7 @@ def quota_command(
                 typer.echo(f"{r.department:<35} | {r.status:<10} | {r.quota:<10} | {r.current:<10} | {avail_str:<10}")
         finally:
             await quota_service.aclose()
+            await client.aclose()
 
     asyncio.run(_fetch())
 

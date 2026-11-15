@@ -907,3 +907,286 @@ class TestScraperFlow:
         assert len(result.courses) == 2
         assert cmpe_calls == 2
 
+
+class TestEnrichmentAndCatalog:
+    """Tests for Desc. popup enrichment, syllabus PDF extraction, 304 caching, and EN/TR catalog crawling."""
+
+    @staticmethod
+    def _build_pdf_bytes(text: str = "CHEM 101 Syllabus Content") -> bytes:
+        stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("latin-1")
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+            f"4 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n",
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        ]
+        buf = bytearray(b"%PDF-1.4\n")
+        offsets: list[int] = []
+        for obj in objs:
+            offsets.append(len(buf))
+            buf.extend(obj)
+        xref_offset = len(buf)
+        buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets:
+            buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        buf.extend(
+            f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(buf)
+
+    @pytest.mark.asyncio
+    async def test_enrich_courses_extracts_pdf_and_uses_304_cache_and_fault_fallback(self) -> None:
+        from boun_scrape.domain.models import Course
+        from boun_scrape.scraper.enrichment import (
+            enrich_courses_with_descriptions_and_syllabi,
+            extract_text_from_bytes,
+        )
+
+        # Corrupt PDF must never crash extraction
+        assert extract_text_from_bytes(b"%PDF-corrupt-garbage", "application/pdf", "bad.pdf") == ""
+
+        pdf_bytes = self._build_pdf_bytes("CHEM 101 Fall Syllabus")
+        pdf_hits = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal pdf_hits
+            path = request.url.path
+            if "coursedescription.asp" in path and "CHEM101" in str(request.url):
+                html = (
+                    '<a href="http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu">Course Description</a>'
+                    '<a href="/scripts/instructor/coursedescriptions/2026-2027-1/CHEM10101.PDF">Download Syllabus of This Course</a>'
+                )
+                return httpx.Response(200, text=html)
+            if "coursedescription.asp" in path and "CHEM999" in str(request.url):
+                return httpx.Response(500, text="upstream error")
+            if path.endswith("CHEM10101.PDF"):
+                pdf_hits += 1
+                if request.headers.get("if-none-match") == '"v1-etag"':
+                    return httpx.Response(304, headers={"ETag": '"v1-etag"'})
+                return httpx.Response(
+                    200,
+                    content=pdf_bytes,
+                    headers={"Content-Type": "application/pdf", "ETag": '"v1-etag"'},
+                )
+            return httpx.Response(404)
+
+        c1 = Course(
+            term="2026/2027-1",
+            department="CHEM",
+            course_code="CHEM101",
+            section="01",
+            course_name="GENERAL CHEMISTRY I",
+            desc_url="/scripts/schedule/coursedescription.asp?course=CHEM101&section=01&term=2026/2027-1",
+        )
+        c_fail = Course(
+            term="2026/2027-1",
+            department="CHEM",
+            course_code="CHEM999",
+            section="01",
+            course_name="FAILED COURSE",
+            desc_url="/scripts/schedule/coursedescription.asp?course=CHEM999&section=01&term=2026/2027-1",
+        )
+        prev_fail = Course(
+            term="2026/2027-1",
+            department="CHEM",
+            course_code="CHEM999",
+            section="01",
+            course_name="FAILED COURSE",
+            syllabus_url="https://registration.bogazici.edu.tr/old.pdf",
+            syllabus_hash="prev_hash_preserved",
+        )
+
+        async_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://registration.bogazici.edu.tr",
+        )
+        async with BounScraperClient(http_client=async_client, max_retries=1, min_jitter=0, max_jitter=0) as client:
+            _, syllabi = await enrich_courses_with_descriptions_and_syllabi(
+                client,
+                [c1, c_fail],
+                previous_courses_by_key={("CHEM", "CHEM999", "01"): prev_fail},
+            )
+            assert len(syllabi) == 1
+            assert "CHEM 101 Fall Syllabus" in syllabi[0].extracted_text
+            assert c1.syllabus_hash == syllabi[0].sha256
+            assert c_fail.syllabus_hash == "prev_hash_preserved"
+
+            # Consecutive scrape with cached ETag returns 304 and preserves extracted text without re-parsing
+            c1_next = Course(
+                term="2026/2027-1",
+                department="CHEM",
+                course_code="CHEM101",
+                section="01",
+                course_name="GENERAL CHEMISTRY I",
+                desc_url="/scripts/schedule/coursedescription.asp?course=CHEM101&section=01&term=2026/2027-1",
+            )
+            _, syllabi_next = await enrich_courses_with_descriptions_and_syllabi(
+                client,
+                [c1_next],
+                existing_syllabi_by_url={syllabi[0].syllabus_url: syllabi[0]},
+            )
+            assert pdf_hits == 2
+            assert c1_next.syllabus_hash == syllabi[0].sha256
+            # Unchanged 304 responses must skip redundant SQLite WAL writes
+            assert syllabi_next == []
+
+    @pytest.mark.asyncio
+    async def test_crawl_university_catalog_merges_en_tr_undergrad_and_grad(self) -> None:
+        from boun_scrape.domain.models import Course
+        from boun_scrape.scraper.enrichment import attach_catalog_hashes, crawl_university_catalog
+
+        pages = {
+            "/en/pages/undergraduate-catalogue/213": '<ul class="site-map-list-content2"><li><a href="/en/pages/lisans-programlari/552">Chem EN</a></li></ul>',
+            "/tr/pages/lisans-programlari/301": '<ul class="site-map-list-content2"><li><a href="/tr/pages/lisans-programlari/44">Kimya TR</a></li></ul>',
+            "/en/pages/graduate-catalogue/215": '<ul class="site-map-list-content2"><li><a href="/en/pages/lisans-programlari/590">Grad EN</a></li></ul>',
+            "/tr/pages/lisansustu-programlari/302": '<ul class="site-map-list-content2"><li><a href="/tr/pages/lisansustu-programlari/374">COGS TR</a></li></ul>',
+            # Empty EN Chemistry page (real Boğaziçi quirk)
+            "/en/pages/lisans-programlari/552": "<html><body><div>Empty EN page</div></body></html>",
+            # Full TR Chemistry page
+            "/tr/pages/lisans-programlari/44": (
+                '<div class="accordion"><a>COURSE DESCRIPTIONS</a><div class="accordion-text">'
+                "<p><strong>CHEM 101 General Chemistry I (3+1+0) 3 ECTS 6</strong><br/>Atomic structure and bonding.</p>"
+                "</div></div>"
+            ),
+            # Empty Grad EN page
+            "/en/pages/lisans-programlari/590": "<html><body></body></html>",
+            # Graduate TR COGS page
+            "/tr/pages/lisansustu-programlari/374": (
+                '<div class="accordion"><a>COURSE DESCRIPTION</a><div class="accordion-text">'
+                "<p><strong>COGS 500 Introduction to Cognitive Science (3+0+0) 3 ECTS 6</strong><br/>Mind and computation.</p>"
+                "</div></div>"
+            ),
+        }
+
+        def cat_handler(request: httpx.Request) -> httpx.Response:
+            body = pages.get(request.url.path)
+            if body is None:
+                return httpx.Response(404)
+            return httpx.Response(200, text=body)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(cat_handler)) as cat_http:
+            catalog = await crawl_university_catalog(http_client=cat_http)
+
+        assert "CHEM101" in catalog
+        assert "COGS500" in catalog
+        assert "Atomic structure and bonding." in catalog["CHEM101"].canonical_text
+        assert "Mind and computation." in catalog["COGS500"].canonical_text
+
+        c_chem = Course(term="2026/2027-1", department="CHEM", course_code="CHEM101", section="01", course_name="Chem")
+        c_cogs = Course(term="2026/2027-1", department="COGS", course_code="COGS 500", section="01", course_name="Cogs")
+        attach_catalog_hashes([c_chem, c_cogs], catalog)
+        assert c_chem.catalog_hash == catalog["CHEM101"].content_hash
+        assert c_cogs.catalog_hash == catalog["COGS500"].content_hash
+
+    @pytest.mark.asyncio
+    async def test_external_syllabus_ssrf_and_size_caps(self) -> None:
+        from boun_scrape.domain.models import Course
+        from boun_scrape.scraper.enrichment import (
+            enrich_courses_with_descriptions_and_syllabi,
+            validate_external_url,
+        )
+
+        # SSRF checks reject loopback, link-local metadata, private ranges, and non-HTTP schemes
+        for bad_url in (
+            "http://127.0.0.1/secret.pdf",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://localhost/admin",
+            "file:///etc/passwd",
+            "https://internal.service.local/syl.pdf",
+        ):
+            with pytest.raises(ValueError):
+                await validate_external_url(bad_url, resolve_dns=False)
+
+        # Subdomain like registration.cmpe.boun.edu.tr must NOT be treated as portal origin
+        await validate_external_url("https://registration.cmpe.boun.edu.tr/syllabus.pdf", resolve_dns=False)
+
+        def portal_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "coursedescription.asp" in path and "CHEM201" in str(request.url):
+                return httpx.Response(
+                    200,
+                    text='<a href="https://ext.example.edu/chem201.txt">Download Syllabus</a>',
+                )
+            if "coursedescription.asp" in path and "CHEM202" in str(request.url):
+                return httpx.Response(
+                    200,
+                    text='<a href="https://ext.example.edu/redirect-ssrf.pdf">Download Syllabus</a>',
+                )
+            if "coursedescription.asp" in path and "CHEM203" in str(request.url):
+                return httpx.Response(
+                    200,
+                    text='<a href="https://ext.example.edu/oversized.pdf">Download Syllabus</a>',
+                )
+            return httpx.Response(404)
+
+        ext_calls: list[str] = []
+
+        def ext_handler(request: httpx.Request) -> httpx.Response:
+            ext_calls.append(str(request.url))
+            if str(request.url).endswith("/chem201.txt"):
+                return httpx.Response(
+                    200,
+                    content=b"External syllabus content",
+                    headers={"Content-Type": "text/plain"},
+                )
+            if str(request.url).endswith("/redirect-ssrf.pdf"):
+                return httpx.Response(302, headers={"Location": "http://127.0.0.1/internal"})
+            if str(request.url).endswith("/oversized.pdf"):
+                return httpx.Response(
+                    200,
+                    content=b"X" * 2048,
+                    headers={"Content-Type": "application/pdf"},
+                )
+            return httpx.Response(404)
+
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(portal_handler),
+                base_url="https://registration.bogazici.edu.tr",
+            ) as portal_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(ext_handler)) as ext_http,
+        ):
+            client = BounScraperClient(http_client=portal_http, min_jitter=0, max_jitter=0)
+            courses = [
+                Course(
+                    term="2026/2027-1",
+                    department="CHEM",
+                    course_code="CHEM201",
+                    section="01",
+                    course_name="OK Ext",
+                    desc_url="/scripts/schedule/coursedescription.asp?course=CHEM201",
+                ),
+                Course(
+                    term="2026/2027-1",
+                    department="CHEM",
+                    course_code="CHEM202",
+                    section="01",
+                    course_name="Redirect SSRF",
+                    desc_url="/scripts/schedule/coursedescription.asp?course=CHEM202",
+                ),
+                Course(
+                    term="2026/2027-1",
+                    department="CHEM",
+                    course_code="CHEM203",
+                    section="01",
+                    course_name="Oversized",
+                    desc_url="/scripts/schedule/coursedescription.asp?course=CHEM203",
+                ),
+            ]
+            enriched, syllabi = await enrich_courses_with_descriptions_and_syllabi(
+                client,
+                courses,
+                external_client=ext_http,
+                max_syllabus_bytes=512,
+            )
+
+        assert len(syllabi) == 1
+        assert syllabi[0].syllabus_url == "https://ext.example.edu/chem201.txt"
+        assert "External syllabus content" in syllabi[0].extracted_text
+        assert enriched[0].syllabus_hash == syllabi[0].sha256
+        # Blocked SSRF redirect & oversized download fail safely without touching 127.0.0.1
+        assert not any("127.0.0.1" in u for u in ext_calls)
+        assert enriched[1].syllabus_hash == ""
+        assert enriched[2].syllabus_hash == ""
+

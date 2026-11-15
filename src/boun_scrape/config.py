@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     scraper_default_term: str | None = Field(default=None, validation_alias=AliasChoices("BOUN_DEFAULT_TERM", "DEFAULT_TERM", "scraper_default_term"))
     scraper_auto_run: bool = Field(default=True, validation_alias=AliasChoices("BOUN_AUTO_RUN", "AUTO_RUN", "scraper_auto_run"))
     quota_retention_days: int = Field(default=30, validation_alias=AliasChoices("BOUN_QUOTA_RETENTION_DAYS", "QUOTA_RETENTION_DAYS", "quota_retention_days"))
+    scrape_catalog: bool = Field(default=True, validation_alias=AliasChoices("BOUN_SCRAPE_CATALOG", "SCRAPE_CATALOG", "scrape_catalog"))
+    catalog_concurrency: int = Field(default=5, validation_alias=AliasChoices("BOUN_CATALOG_CONCURRENCY", "CATALOG_CONCURRENCY", "catalog_concurrency"))
 
     @model_validator(mode="after")
     def _resolve_secrets(self) -> "Settings":

@@ -15,6 +15,7 @@ dependencies = [
     "croniter>=2.0.0",
     "python-multipart>=0.0.18",
     "bcrypt>=4.0.0",
+    "pypdf>=7.1.0",
 ]
 
 [project.optional-dependencies]
@@ -36,3 +37,14 @@ packages = ["src/boun_scrape"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "C901"]
+ignore = ["E501"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10

@@ -103,6 +103,7 @@ def _get_shared_scheduler() -> ScrapeScheduler:
         cron_expression=settings.scraper_cron,
         default_term=settings.scraper_default_term,
         settings=settings,
+        enable_catalog_crawl=settings.scrape_catalog,
     )
 
 

@@ -1,17 +1,23 @@
 """Course catalog, department, and term query endpoints."""
 
 import hashlib
+import re
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
 from boun_scrape.api.deps import get_course_repo_dep
+from boun_scrape.api.rate_limit import feeds_rate_limit_dep
 from boun_scrape.domain.dto import (
+    CatalogDescriptionDTO,
+    CourseContentDTO,
     CourseDTO,
     CourseFilterParams,
     DepartmentDTO,
     PaginatedResponse,
     StatsDTO,
+    catalog_to_dto,
+    course_content_to_dto,
     course_to_dto,
     department_to_dto,
 )
@@ -109,6 +115,102 @@ def get_course_by_id(
             detail=f"Course with ID {course_id} not found.",
         )
     return course_to_dto(course)
+
+
+@router.get(
+    "/courses/{course_id}/content",
+    response_model=CourseContentDTO,
+    summary="Get course links, extracted syllabus text, and catalog description",
+)
+def get_course_content(
+    course_id: int,
+    repo: Annotated[CourseRepository, Depends(get_course_repo_dep)],
+) -> CourseContentDTO:
+    """Return combined registration links, extracted syllabus text, and university catalog text."""
+    course = repo.get_course_by_id(course_id)
+    if course is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Course with ID {course_id} not found.",
+        )
+    syllabus = (
+        repo.get_syllabus_by_url(course.syllabus_url, include_raw_bytes=False)
+        if course.syllabus_url
+        else None
+    )
+    catalog = repo.get_catalog_description(course.course_code)
+    return course_content_to_dto(course, syllabus=syllabus, catalog=catalog)
+
+
+@router.get(
+    "/courses/{course_id}/syllabus",
+    summary="Download stored syllabus artifact for a course",
+    dependencies=[Depends(feeds_rate_limit_dep)],
+)
+def get_course_syllabus(
+    course_id: int,
+    request: Request,
+    repo: Annotated[CourseRepository, Depends(get_course_repo_dep)],
+) -> Response:
+    """Serve stored syllabus binary payload (e.g. PDF) with XSS neutralization and ETag support."""
+    course = repo.get_course_by_id(course_id)
+    if course is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Course with ID {course_id} not found.",
+        )
+    if not course.syllabus_url:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No syllabus available for course ID {course_id}.",
+        )
+    syllabus = repo.get_syllabus_by_url(course.syllabus_url, include_raw_bytes=True)
+    if syllabus is None or not syllabus.raw_content:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Syllabus content not stored for course ID {course_id}.",
+        )
+
+    etag = f'"{syllabus.sha256}"' if syllabus.sha256 else ""
+    if etag and _matches_etag(request.headers.get("if-none-match"), etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+
+    raw_ctype = (syllabus.content_type or "").split(";", 1)[0].strip().lower()
+    safe_media_type = "application/pdf" if raw_ctype == "application/pdf" else "application/octet-stream"
+    ext = "pdf" if safe_media_type == "application/pdf" else "bin"
+    safe_code = re.sub(r"[^A-Za-z0-9_-]", "", f"{course.course_code}_{course.section}") or f"course_{course_id}"
+    headers = {
+        "Cache-Control": "public, max-age=300",
+        "Content-Disposition": f'attachment; filename="{safe_code}_syllabus.{ext}"',
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag:
+        headers["ETag"] = etag
+    return Response(
+        content=syllabus.raw_content,
+        media_type=safe_media_type,
+        headers=headers,
+    )
+
+
+@router.get(
+    "/catalog/{course_code}",
+    response_model=CatalogDescriptionDTO,
+    summary="Get university catalog description by course code",
+)
+def get_catalog_description(
+    course_code: str,
+    repo: Annotated[CourseRepository, Depends(get_course_repo_dep)],
+) -> CatalogDescriptionDTO:
+    """Retrieve merged EN/TR university catalog description for a course code."""
+    cat = repo.get_catalog_description(course_code)
+    if cat is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Catalog description for '{course_code}' not found.",
+        )
+    return catalog_to_dto(cat)
 
 
 @router.get(

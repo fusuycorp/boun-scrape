@@ -4,7 +4,6 @@ from collections import deque
 from datetime import datetime, timezone
 import logging
 from threading import Lock
-from typing import Any
 
 from boun_scrape.domain.dto import LogEntryDTO
 

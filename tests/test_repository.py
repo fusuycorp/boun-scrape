@@ -1070,3 +1070,88 @@ class TestRepository:
             # Verify course_slots contiguous room was backfilled
             slot2 = conn.execute("SELECT room FROM course_slots WHERE id = 2").fetchone()
             assert slot2["room"] == "İB 102"
+
+    def test_syllabi_catalog_persistence_and_atomic_cycle_rollback(self, repo: CourseRepository) -> None:
+        from boun_scrape.domain.models import (
+            CatalogDescription,
+            CourseSyllabus,
+            DepartmentStatus,
+        )
+
+        term = "2026/2027-1"
+        dept = Department(code="CMPE", name="Computer Engineering")
+        c1 = Course(
+            term=term,
+            department="CMPE",
+            course_code="CMPE 150",
+            section="01",
+            course_name="Intro",
+            syllabus_url="https://example.edu/cmpe150.pdf",
+            syllabus_hash="sha-cmpe150",
+        )
+        syl = CourseSyllabus(
+            syllabus_url="https://example.edu/cmpe150.pdf",
+            content_type="application/pdf",
+            byte_size=12,
+            sha256="sha-cmpe150",
+            raw_content=b"%PDF-rawbytes",
+            extracted_text="CMPE 150 syllabus",
+        )
+        cat = CatalogDescription(
+            course_code="CMPE150",
+            display_code="CMPE 150",
+            title="Intro",
+            canonical_text="Catalog text for CMPE 150",
+            content_hash="cat-sha",
+        )
+
+        saved_count = repo.persist_scrape_cycle(
+            term=term,
+            departments=[dept],
+            failed_statuses=[],
+            courses=[c1],
+            scraped_departments=["CMPE"],
+            syllabi=[syl],
+            catalog_descriptions=[cat],
+            deltas=[],
+            run_id="atomic-ok",
+            is_active=True,
+        )
+        assert saved_count == 1
+        assert c1.id is not None
+
+        # include_raw_bytes=False strips raw_content while retaining extracted_text
+        meta_only = repo.get_syllabi_by_urls([syl.syllabus_url], include_raw_bytes=False)
+        assert meta_only[syl.syllabus_url].raw_content == b""
+        assert meta_only[syl.syllabus_url].extracted_text == "CMPE 150 syllabus"
+        with_bytes = repo.get_syllabi_by_urls([syl.syllabus_url], include_raw_bytes=True)
+        assert with_bytes[syl.syllabus_url].raw_content == b"%PDF-rawbytes"
+        assert repo.get_catalog_description("cmpe 150") is not None
+
+        # 2. Mid-transaction failure rolls back the entire cycle cleanly
+        c2 = Course(term=term, department="CMPE", course_code="CMPE 160", section="01", course_name="OOP")
+        orig_save_deltas = repo._conn_save_deltas
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("mid-tx boom")
+
+        repo._conn_save_deltas = _boom  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="mid-tx boom"):
+                repo.persist_scrape_cycle(
+                    term=term,
+                    departments=[dept],
+                    failed_statuses=[("CMPE", 1, DepartmentStatus.QUARANTINED, "Quarantined")],
+                    courses=[c2],
+                    scraped_departments=["CMPE"],
+                    syllabi=[],
+                    catalog_descriptions=[],
+                    deltas=[],
+                    run_id="atomic-fail",
+                    is_active=True,
+                )
+        finally:
+            repo._conn_save_deltas = orig_save_deltas  # type: ignore[method-assign]
+        persisted_after_rollback = repo.get_courses_by_term(term)
+        assert [c.course_code for c in persisted_after_rollback] == ["CMPE 150"]
+        assert repo.get_term_coverage(term).departments[0].status == DepartmentStatus.COMPLETED

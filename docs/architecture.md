@@ -11,9 +11,9 @@ boun-scrape provides automated scraping, in-process parsing, change detection, r
 ### Key Architectural Characteristics
 - **Single Python package.** All backend logic — scraping, parsing, diffing, persistence, scheduling, and the HTTP API — lives in `src/boun_scrape/`, organized into `domain/`, `scraper/`, `storage/`, `pipeline/`, `feeds/`, `scheduler/`, `api/`, and `cli/` modules. There is no separate `/backend` directory and no standalone subprocess scripts.
 - **Fully asynchronous.** The scraper uses `httpx.AsyncClient` with `asyncio.Semaphore`-bounded concurrency (default 10, configurable via `MAX_CONCURRENCY`), not threads or process pools.
-- **Embedded persistent datastore.** SQLite in WAL mode — a single file, zero external DB dependency.
-- **On-demand, not automatic scheduling.** Scraping runs only when explicitly triggered: via the CLI (`boun-scrape scrape` for a one-off run, `boun-scrape daemon` for periodic interval/cron scraping), or via an authenticated API call (`POST /api/v1/scraper/trigger`). The shipped `docker-compose.yml` does **not** run the daemon — its `backend` service only serves the API.
-- **Change detection built in.** Every scrape cycle diffs the newly scraped courses against what's currently in the database for that term, using SHA-256 content hashing, and records categorized delta events.
+- **Embedded persistent datastore.** SQLite in WAL mode — a single file, zero external DB dependency (`courses`, `course_slots`, `course_syllabi`, `course_catalog_descriptions`, `departments`, `scrape_runs`, `course_deltas`, `quota_snapshots`).
+- **Auto-started scheduler daemon + on-demand triggers.** During FastAPI `lifespan` startup, `ScrapeScheduler.start()` is invoked automatically when `Settings.scraper_auto_run=True` (the default; skipped when `environment` is `test`/`testing` or `SCRAPER_AUTO_RUN=false`). Cycles can also be triggered via CLI (`boun-scrape scrape`, `boun-scrape daemon`) or API (`POST /api/v1/scraper/trigger`).
+- **Change detection & enrichment built in.** Every scrape cycle optionally crawls the EN/TR university course catalog (`SCRAPE_CATALOG=true`, once per multi-term run), fetches course description links and syllabi (`pypdf` + SSRF/size caps), diffs against persisted term data with SHA-256 hashing, and persists atomically via `CourseRepository.persist_scrape_cycle()`.
 - **Live quota proxy.** Real-time quota lookups are proxied to `registration.boun.edu.tr` on demand, with a short in-memory TTL cache.
 - **Single API surface.** One typed, documented surface under `/api/v1/*`, used by both external API clients and the shipped React frontend.
 - **Containerized.** Root `Dockerfile` builds the Python backend; `frontend/Dockerfile` builds the React SPA behind Nginx. `docker-compose.yml` wires the two together.
@@ -66,7 +66,7 @@ boun-scrape provides automated scraping, in-process parsing, change detection, r
                                         +-------------------------------------------+
 ```
 
-Note: `docker-compose.yml`'s `backend` service runs `serve` only (via the Dockerfile `CMD`). Nothing in the shipped compose file invokes `boun-scrape daemon`; the `ScrapeScheduler`'s periodic loop is dormant unless a process explicitly calls `.start()` on it (which the CLI's `daemon` command does).
+Note: When `Settings.scraper_auto_run` is `True` (default) and `ENVIRONMENT` is not `test`/`testing`, FastAPI `lifespan` starts `ScrapeScheduler` automatically on server boot and awaits `cleanup_shared_resources()` on SIGTERM/shutdown. Setting `SCRAPER_AUTO_RUN=false` (`BOUN_AUTO_RUN=false`) keeps the scheduler dormant until `POST /api/v1/scraper/start-daemon` or `POST /api/v1/scraper/trigger` is called.
 
 ---
 
@@ -83,8 +83,8 @@ Note: `docker-compose.yml`'s `backend` service runs `serve` only (via the Docker
 - **Framework**: FastAPI (Python 3.12+) served via Uvicorn.
 - **Dependency management**: `uv`, `pyproject.toml`.
 - **Package structure**:
-  - `domain/` — pure dataclasses (`Course`, `CourseSlot`, `Department`, `QuotaRecord`, `ScrapeRunSummary`, `RunStatus`), change events (`CourseDeltaEvent`, `ChangeType`), and pydantic DTOs for the API boundary.
-  - `scraper/` — `slot_tokenizer.py` (day/hour/room string parsing), `parser.py` (BeautifulSoup HTML → domain objects), `client.py` (async httpx client: windows-1254 decoding, jitter, retry/backoff, reCAPTCHA detection), `quota.py` (live quota fetch with TTL cache), `flow.py` (async scrape orchestration with `asyncio.Semaphore` concurrency).
+  - `domain/` — pure dataclasses (`Course`, `CourseSlot`, `CourseSyllabus`, `CatalogDescription`, `Department`, `QuotaRecord`, `ScrapeRunSummary`), state enums (`RunStatus`, `DepartmentStatus`, `SchedulerDaemonState`, `SchedulerCycleState`), change events (`CourseDeltaEvent`, `ChangeType`), and pydantic DTOs.
+  - `scraper/` — `slot_tokenizer.py` (day/hour/room tokenization), `parser.py` (BeautifulSoup HTML parsers + Turkish Unicode case-folding), `client.py` (async httpx client: windows-1254 decoding, jitter, retry/backoff, reCAPTCHA detection), `enrichment.py` (Desc./syllabus fetch with SSRF + 15 MiB caps, `pypdf` extraction, EN/TR catalog crawl), `quota.py` (TTL-cached live quota fetch), `flow.py` (async scrape orchestration with canary circuit breaker).
   - `storage/` — `database.py` (SQLite connection/schema manager, WAL mode), `repository.py` (`CourseRepository`, all queries).
   - `pipeline/` — `delta.py` (SHA-256 content-hash diffing), `exporter.py` (JSON/CSV/SQLite export with atomic temp-file + `os.replace` writes).
   - `feeds/` — `webhooks.py` (HMAC-SHA256 signed async webhook dispatcher).
@@ -94,8 +94,9 @@ Note: `docker-compose.yml`'s `backend` service runs `serve` only (via the Docker
 - See [backend-architecture.md](backend-architecture.md) for full module detail.
 
 ### 3.3 Scraping & Change Detection
-- Scraping is invoked as a single async call, not a multi-stage subprocess pipeline: `scrape_term_pipeline()` discovers departments for a term, then fetches and parses each department's schedule concurrently (bounded by `asyncio.Semaphore`).
-- Each scrape cycle (`ScrapeScheduler.execute_scrape_cycle`) does, in order: resolve target term → scrape current courses → load previously-persisted courses for that term → compute deltas (`pipeline/delta.py`) → atomically replace persisted courses/slots for the term → save deltas → optionally export artifacts → optionally dispatch webhooks.
+- `scrape_term_pipeline()` resolves departments (preserving prior failed/quarantined state or skipping completed departments on resume), fetches schedules concurrently under `asyncio.Semaphore`, runs a secondary retry sweep on transient failures, and trips a portal canary circuit breaker on repeated consecutive errors.
+- Each scrape cycle (`ScrapeScheduler.execute_scrape_cycle`) discovers/resolves the term, crawls the EN/TR university catalog (when enabled), enriches courses with description links and syllabi, quarantines anomalous course-count collapses (`DepartmentStatus.QUARANTINED`), computes deltas (`pipeline/delta.py`), commits everything atomically inside one SQLite transaction (`CourseRepository.persist_scrape_cycle()`), exports artifacts from canonical DB state (with non-null DB `id`s), and dispatches webhooks.
+- Run outcomes follow explicit `RunStatus` (`running`, `completed`, `partial`, `failed`) via `compute_run_status()`.
 - See [scraping-pipeline.md](scraping-pipeline.md) for the full breakdown.
 
 ---

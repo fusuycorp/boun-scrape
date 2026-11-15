@@ -406,10 +406,11 @@ class TestAdversarialResilienceAndQuarantine:
         db_courses = repo.get_courses_by_term(term)
         assert len(db_courses) == 8, "Quarantined department courses must not be purged"
 
-        # Department status must be FAILED with Quarantined error, but course_count preserved
+        # Department status must be QUARANTINED with Quarantined error, and course_count preserved
         coverage = repo.get_term_coverage(term)
         assert len(coverage.departments) == 1
-        assert coverage.departments[0].status == "FAILED"
+        assert coverage.departments[0].status == "QUARANTINED"
+        assert coverage.quarantined_departments == 1
         assert coverage.departments[0].course_count == 8
         assert "Quarantined" in (coverage.departments[0].error_message or "")
 

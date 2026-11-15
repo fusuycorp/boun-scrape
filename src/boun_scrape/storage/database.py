@@ -40,8 +40,40 @@ CREATE TABLE IF NOT EXISTS courses (
     sl TEXT,
     required_for TEXT,
     departments TEXT,
+    desc_url TEXT,
+    description_link_url TEXT,
+    syllabus_url TEXT,
+    syllabus_hash TEXT,
+    catalog_hash TEXT,
     content_hash TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Course syllabi store (deduplicated by syllabus_url)
+CREATE TABLE IF NOT EXISTS course_syllabi (
+    syllabus_url TEXT PRIMARY KEY,
+    content_type TEXT,
+    byte_size INTEGER DEFAULT 0,
+    sha256 TEXT,
+    etag TEXT,
+    last_modified TEXT,
+    raw_content BLOB,
+    extracted_text TEXT,
+    fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- University catalog course descriptions (merged EN/TR by normalized course_code)
+CREATE TABLE IF NOT EXISTS course_catalog_descriptions (
+    course_code TEXT PRIMARY KEY,
+    display_code TEXT,
+    title TEXT,
+    en_url TEXT,
+    tr_url TEXT,
+    en_text TEXT,
+    tr_text TEXT,
+    canonical_text TEXT,
+    content_hash TEXT,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -147,7 +179,7 @@ class DatabaseManager:
         except sqlite3.OperationalError as e:
             if "readonly" in str(e).lower() and self.db_path != ":memory:":
                 import os
-                db_p = Path(self.db_path)
+
                 uid = os.getuid() if hasattr(os, "getuid") else "unknown"
                 logger.critical(
                     "SQLite database '%s' is not writable by UID %s. "
@@ -186,131 +218,22 @@ class DatabaseManager:
             conn.executescript(SCHEMA_SQL)
             self._migrate_schema(conn)
 
-    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
-        """Apply additive column migrations for databases created before columns existed."""
-        # 1. scrape_runs migrations
-        scrape_run_cols = {row["name"] for row in conn.execute("PRAGMA table_info(scrape_runs)")}
-        expected_run_cols = [
-            ("term", "TEXT"),
-            ("started_at", "TIMESTAMP"),
-            ("completed_at", "TIMESTAMP"),
-            ("total_departments", "INTEGER DEFAULT 0"),
-            ("completed_departments", "INTEGER DEFAULT 0"),
-            ("total_courses", "INTEGER DEFAULT 0"),
-            ("total_slots", "INTEGER DEFAULT 0"),
-            ("changes_detected", "INTEGER DEFAULT 0"),
-            ("status", "TEXT"),
-            ("error_message", "TEXT"),
-        ]
-        for col, col_def in expected_run_cols:
-            if col not in scrape_run_cols:
-                conn.execute(f"ALTER TABLE scrape_runs ADD COLUMN {col} {col_def}")
+    def _add_missing_columns(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        expected_cols: list[tuple[str, str]],
+    ) -> set[str]:
+        """Add missing columns to an existing SQLite table and return initial columns."""
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for col, col_def in expected_cols:
+            if col not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
                 conn.commit()
+        return existing
 
-        # 2. departments migrations
-        dept_cols = {row["name"] for row in conn.execute("PRAGMA table_info(departments)")}
-        expected_dept_cols = [
-            ("url_bolum", "TEXT"),
-            ("cached_at", "TIMESTAMP"),
-            ("last_scraped_at", "TIMESTAMP"),
-            ("course_count", "INTEGER DEFAULT 0"),
-            ("last_status", "TEXT DEFAULT 'PENDING'"),
-            ("last_error", "TEXT"),
-        ]
-        for col, col_def in expected_dept_cols:
-            if col not in dept_cols:
-                conn.execute(f"ALTER TABLE departments ADD COLUMN {col} {col_def}")
-                conn.commit()
-        if "cached_at" not in dept_cols:
-            conn.execute("UPDATE departments SET cached_at = CURRENT_TIMESTAMP WHERE cached_at IS NULL")
-            conn.commit()
-
-        # 3. courses migrations
-        course_cols = {row["name"] for row in conn.execute("PRAGMA table_info(courses)")}
-        expected_course_cols = [
-            ("course_name", "TEXT"),
-            ("instructor", "TEXT"),
-            ("credits", "REAL"),
-            ("ects", "REAL"),
-            ("delivery_method", "TEXT"),
-            ("exam_location", "TEXT"),
-            ("exam_date", "TEXT"),
-            ("sl", "TEXT"),
-            ("required_for", "TEXT"),
-            ("departments", "TEXT"),
-            ("content_hash", "TEXT"),
-            ("created_at", "TIMESTAMP"),
-            ("updated_at", "TIMESTAMP"),
-        ]
-        for col, col_def in expected_course_cols:
-            if col not in course_cols:
-                conn.execute(f"ALTER TABLE courses ADD COLUMN {col} {col_def}")
-                conn.commit()
-        if "created_at" not in course_cols:
-            conn.execute("UPDATE courses SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
-            conn.commit()
-        if "updated_at" not in course_cols:
-            conn.execute("UPDATE courses SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL")
-            conn.commit()
-
-        # 4. course_slots migrations
-        slot_cols = {row["name"] for row in conn.execute("PRAGMA table_info(course_slots)")}
-        expected_slot_cols = [
-            ("day", "TEXT"),
-            ("hour", "TEXT"),
-            ("room", "TEXT"),
-            ("slot_title", "TEXT"),
-            ("instructor", "TEXT"),
-        ]
-        for col, col_def in expected_slot_cols:
-            if col not in slot_cols:
-                conn.execute(f"ALTER TABLE course_slots ADD COLUMN {col} {col_def}")
-                conn.commit()
-
-        # 5. course_deltas migrations
-        delta_cols = {row["name"] for row in conn.execute("PRAGMA table_info(course_deltas)")}
-        if "department" not in delta_cols:
-            conn.execute("ALTER TABLE course_deltas ADD COLUMN department TEXT NOT NULL DEFAULT ''")
-            conn.commit()
-
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_unique ON courses (term, department, course_code, section)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_courses_pagination ON courses (term, course_code, section, id)"
-        )
-        # S-07: ensure course_deltas created_at index exists for existing DBs
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at ON course_deltas(created_at)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created ON course_deltas(term, created_at)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_dept ON course_deltas(term, department)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured ON quota_snapshots(term, captured_at)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_departments_term ON departments(term)")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_scrape_runs_term_started ON scrape_runs(term, started_at DESC)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_scrape_runs_started ON scrape_runs(started_at DESC)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_iso ON course_deltas(replace(created_at, ' ', 'T'), id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_iso ON course_deltas(term, replace(created_at, ' ', 'T'), id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_iso ON quota_snapshots(replace(captured_at, ' ', 'T'), id)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_iso ON quota_snapshots(term, replace(captured_at, ' ', 'T'), id)"
-        )
+    def _backfill_legacy_data(self, conn: sqlite3.Connection) -> None:
+        """Apply idempotent timestamp, department, and slot-room backfills on legacy DBs."""
         try:
             conn.execute(
                 "UPDATE quota_snapshots SET captured_at = replace(captured_at, ' ', 'T') "
@@ -324,7 +247,6 @@ class DatabaseManager:
                 "UPDATE course_deltas SET department = substr(course_code, 1, instr(course_code, ' ') - 1) "
                 "WHERE (department IS NULL OR department = '') AND course_code LIKE '% %'"
             )
-            # Backfill multi-hour contiguous room forward-fill for existing slot records
             slot_forward_fill_sql = """
                 UPDATE course_slots
                 SET room = (
@@ -367,61 +289,148 @@ class DatabaseManager:
                   )
             """
             for _ in range(3):
-                cur = conn.execute(slot_forward_fill_sql)
-                if cur.rowcount <= 0:
+                if conn.execute(slot_forward_fill_sql).rowcount <= 0:
                     break
             conn.commit()
         except sqlite3.OperationalError:
             pass
 
-        # 6. Fix legacy course_slots FK missing ON DELETE CASCADE (prod DBs created
-        #    before the CASCADE fix have NO ACTION, causing DELETE FROM courses
-        #    to fail with FOREIGN KEY constraint when slots exist). SQLite cannot
-        #    ALTER a FK, so we recreate the table when the FK is wrong.
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        """Apply additive column migrations for databases created before columns existed."""
+        self._add_missing_columns(
+            conn,
+            "scrape_runs",
+            [
+                ("term", "TEXT"),
+                ("started_at", "TIMESTAMP"),
+                ("completed_at", "TIMESTAMP"),
+                ("total_departments", "INTEGER DEFAULT 0"),
+                ("completed_departments", "INTEGER DEFAULT 0"),
+                ("total_courses", "INTEGER DEFAULT 0"),
+                ("total_slots", "INTEGER DEFAULT 0"),
+                ("changes_detected", "INTEGER DEFAULT 0"),
+                ("status", "TEXT"),
+                ("error_message", "TEXT"),
+            ],
+        )
+        dept_cols = self._add_missing_columns(
+            conn,
+            "departments",
+            [
+                ("url_bolum", "TEXT"),
+                ("cached_at", "TIMESTAMP"),
+                ("last_scraped_at", "TIMESTAMP"),
+                ("course_count", "INTEGER DEFAULT 0"),
+                ("last_status", "TEXT DEFAULT 'PENDING'"),
+                ("last_error", "TEXT"),
+            ],
+        )
+        if "cached_at" not in dept_cols:
+            conn.execute("UPDATE departments SET cached_at = CURRENT_TIMESTAMP WHERE cached_at IS NULL")
+            conn.commit()
+
+        course_cols = self._add_missing_columns(
+            conn,
+            "courses",
+            [
+                ("course_name", "TEXT"),
+                ("instructor", "TEXT"),
+                ("credits", "REAL"),
+                ("ects", "REAL"),
+                ("delivery_method", "TEXT"),
+                ("exam_location", "TEXT"),
+                ("exam_date", "TEXT"),
+                ("sl", "TEXT"),
+                ("required_for", "TEXT"),
+                ("departments", "TEXT"),
+                ("desc_url", "TEXT"),
+                ("description_link_url", "TEXT"),
+                ("syllabus_url", "TEXT"),
+                ("syllabus_hash", "TEXT"),
+                ("catalog_hash", "TEXT"),
+                ("content_hash", "TEXT"),
+                ("created_at", "TIMESTAMP"),
+                ("updated_at", "TIMESTAMP"),
+            ],
+        )
+        if "created_at" not in course_cols:
+            conn.execute("UPDATE courses SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
+            conn.commit()
+        if "updated_at" not in course_cols:
+            conn.execute("UPDATE courses SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL")
+            conn.commit()
+
+        self._add_missing_columns(
+            conn,
+            "course_slots",
+            [
+                ("day", "TEXT"),
+                ("hour", "TEXT"),
+                ("room", "TEXT"),
+                ("slot_title", "TEXT"),
+                ("instructor", "TEXT"),
+            ],
+        )
+        self._add_missing_columns(
+            conn, "course_deltas", [("department", "TEXT NOT NULL DEFAULT ''")]
+        )
+
+        for index_sql in (
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_unique ON courses (term, department, course_code, section)",
+            "CREATE INDEX IF NOT EXISTS idx_courses_pagination ON courses (term, course_code, section, id)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at ON course_deltas(created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created ON course_deltas(term, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_dept ON course_deltas(term, department)",
+            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured ON quota_snapshots(term, captured_at)",
+            "CREATE INDEX IF NOT EXISTS idx_departments_term ON departments(term)",
+            "CREATE INDEX IF NOT EXISTS idx_scrape_runs_term_started ON scrape_runs(term, started_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_scrape_runs_started ON scrape_runs(started_at DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_iso ON course_deltas(replace(created_at, ' ', 'T'), id)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_iso ON course_deltas(term, replace(created_at, ' ', 'T'), id)",
+            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_iso ON quota_snapshots(replace(captured_at, ' ', 'T'), id)",
+            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_iso ON quota_snapshots(term, replace(captured_at, ' ', 'T'), id)",
+        ):
+            conn.execute(index_sql)
+
+        self._backfill_legacy_data(conn)
         self._migrate_course_slots_fk(conn)
 
-    def _migrate_course_slots_fk(self, conn: sqlite3.Connection) -> None:
-        """Recreate course_slots with correct ON DELETE CASCADE if legacy FK detected."""
+    def _begin_immediate_with_retry(self, conn: sqlite3.Connection) -> bool:
+        """Acquire BEGIN IMMEDIATE lock with bounded exponential retry for WAL contention."""
+        for attempt in range(3):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return True
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 2:
+                    time.sleep(0.05 * (2**attempt))
+                    continue
+                logger.warning("course_slots FK migration: BEGIN IMMEDIATE failed (%s)", exc)
+                raise
+        return False
+
+    def _has_valid_course_slots_fk(self, conn: sqlite3.Connection) -> bool:
         try:
             fk_rows = conn.execute("PRAGMA foreign_key_list(course_slots)").fetchall()
         except sqlite3.OperationalError:
-            return
-        # Already correct if exactly one FK to courses(id) with CASCADE
-        if fk_rows and all(
+            return True
+        if not fk_rows or not all(
             r["table"] == "courses" and r["from"] == "course_id" and r["to"] == "id" and r["on_delete"] == "CASCADE"
             for r in fk_rows
         ):
-            # Also verify NOT NULL on course_id (legacy prod had nullable)
-            col_info = {r["name"]: r for r in conn.execute("PRAGMA table_info(course_slots)").fetchall()}
-            course_id_row = col_info.get("course_id")
-            if course_id_row is not None and course_id_row["notnull"] == 1:
-                return
-        # Need rebuild — preserve data, rebuild with correct schema
+            return False
+        col_info = {r["name"]: r for r in conn.execute("PRAGMA table_info(course_slots)").fetchall()}
+        course_id_row = col_info.get("course_id")
+        return course_id_row is not None and course_id_row["notnull"] == 1
+
+    def _migrate_course_slots_fk(self, conn: sqlite3.Connection) -> None:
+        """Recreate course_slots with correct ON DELETE CASCADE if legacy FK detected."""
+        if self._has_valid_course_slots_fk(conn):
+            return
         try:
             conn.execute("PRAGMA foreign_keys = OFF")
-            # Retry BEGIN IMMEDIATE under contention (API + scheduler on same file)
-            for attempt in range(3):
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    break
-                except sqlite3.OperationalError as exc:
-                    msg = str(exc).lower()
-                    is_busy = "locked" in msg or "busy" in msg
-                    if is_busy and attempt < 2:
-                        time.sleep(0.05 * (2**attempt))
-                        continue
-                    logger.warning("course_slots FK migration: BEGIN IMMEDIATE failed (%s)", exc)
-                    try:
-                        conn.execute("PRAGMA foreign_keys = ON")
-                    except Exception:
-                        pass
-                    raise
-            else:
-                # Could not acquire lock after retries
-                try:
-                    conn.execute("PRAGMA foreign_keys = ON")
-                except Exception:
-                    pass
+            if not self._begin_immediate_with_retry(conn):
                 return
             conn.executescript(
                 """
@@ -444,29 +453,19 @@ class DatabaseManager:
             )
             if conn.in_transaction:
                 conn.execute("COMMIT")
-            # Verify no FK violations after rebuild
             violations = conn.execute("PRAGMA foreign_key_check").fetchall()
             if violations:
                 logger.warning("course_slots FK migration: %d violations after rebuild (best-effort)", len(violations))
         except sqlite3.OperationalError as exc:
-            # "cannot commit - no transaction is active" is benign if executescript already committed
             if "no transaction" in str(exc).lower():
                 logger.warning("course_slots FK migration commit benign: %s", exc)
             else:
-                try:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                except Exception:
-                    pass
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
         except Exception as exc:
             logger.warning("course_slots FK migration failed: %s", exc)
-            try:
+            if conn.in_transaction:
                 conn.execute("ROLLBACK")
-            except Exception:
-                pass
         finally:
-            try:
-                conn.execute("PRAGMA foreign_keys = ON")
-            except Exception:
-                pass
+            conn.execute("PRAGMA foreign_keys = ON")

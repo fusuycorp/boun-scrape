@@ -89,39 +89,33 @@ def parse_hours(hour_str: str | None, num_slots: int) -> list[str]:
     return res[:num_slots]
 
 
-def parse_rooms(room_raw: str | None, num_slots: int) -> list[str]:
-    """Parse classroom codes, handling delimiters, HTML entities, replication, and padding.
+def _split_room_parts(cleaned: str) -> list[str]:
+    """Split raw cleaned room text on delimiters preserving positional blanks."""
+    if "|" not in cleaned and "\n" not in cleaned and "\r" not in cleaned:
+        return [cleaned]
+    raw_parts = cleaned.replace("\r", "|").replace("\n", "|").split("|")
+    return [p.strip() for p in raw_parts]
 
-    - Single room with multiple slots is replicated across all slots.
-    - Missing rooms are padded with empty strings up to num_slots.
-    - Multiple rooms delimited by '|' or whitespace are assigned positionally.
-    """
+
+def parse_rooms(room_raw: str | None, num_slots: int) -> list[str]:
+    """Parse classroom codes, handling delimiters, HTML entities, replication, and padding."""
     if num_slots <= 0:
         return []
-
     if not room_raw:
         return [""] * num_slots
 
     cleaned = room_raw.replace("&nbsp;", " ").strip()
     if not cleaned:
         return [""] * num_slots
-
     if cleaned == "TBA":
         return ["TBA"] * num_slots
 
-    # If pipes or newlines exist, preserve empty intermediate segments
-    if "|" in cleaned or "\n" in cleaned or "\r" in cleaned:
-        raw_parts = cleaned.replace("\r", "|").replace("\n", "|").split("|")
-        parts = [p.strip() for p in raw_parts]
-        if not any(parts):
-            return [""] * num_slots
-    else:
-        parts = [cleaned]
-
+    parts = _split_room_parts(cleaned)
+    if not any(parts):
+        return [""] * num_slots
     if len(parts) == 1 and num_slots > 1 and parts[0]:
         return parts * num_slots
 
-    # Forward-fill subsequent blank slots if preceded by a valid room
     for i in range(1, len(parts)):
         if not parts[i] and parts[i - 1]:
             parts[i] = parts[i - 1]
@@ -129,7 +123,6 @@ def parse_rooms(room_raw: str | None, num_slots: int) -> list[str]:
     if len(parts) < num_slots:
         pad_val = parts[-1] if parts else ""
         return parts + [pad_val] * (num_slots - len(parts))
-
     return parts[:num_slots]
 
 

@@ -1,11 +1,12 @@
 """Unit and integration tests for ScrapeScheduler runner and execution cycle."""
 
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 import asyncio
 import httpx
 import pytest
 
-from boun_scrape.domain.models import Department, RunStatus, TermScrapeResult
+from boun_scrape.domain.models import Course, Department, RunStatus, TermScrapeResult
 from boun_scrape.feeds.webhooks import WebhookDispatcher
 from boun_scrape.scheduler.runner import (
     ScrapeAlreadyRunningError,
@@ -220,10 +221,8 @@ class TestScrapeScheduler:
             fail_ad["value"] = True
             summary2 = await scheduler.execute_scrape_cycle(export=False, dispatch_webhooks=False)
 
-            # The run itself still completes -- per-department failures are
-            # swallowed inside scrape_term_pipeline, not propagated as a
-            # run-level failure.
-            assert summary2.status == RunStatus.COMPLETED
+            # Partial department failures produce RunStatus.PARTIAL
+            assert summary2.status == RunStatus.PARTIAL
             assert summary2.total_departments == 2
             assert summary2.completed_departments == 1
 
@@ -707,7 +706,7 @@ class TestScrapeScheduler:
         )
 
         summary = await scheduler.execute_scrape_cycle(export=False, dispatch_webhooks=False)
-        assert summary.status == RunStatus.COMPLETED
+        assert summary.status == RunStatus.PARTIAL
         # Since MATH failed, MATH courses were not considered deleted: 0 deltas!
         assert summary.changes_detected == 0
         await scheduler.aclose()
@@ -886,5 +885,221 @@ class TestScrapeScheduler:
         with pytest.raises(ValueError, match="Invalid cron expression"):
             scheduler.update_config(cron_expression="not a cron")
 
+        await scheduler.aclose()
+
+    @pytest.mark.asyncio
+    async def test_consecutive_scrapes_detect_syllabus_and_catalog_changes(
+        self, tmp_path: Path
+    ) -> None:
+        from boun_scrape.domain.events import ChangeType
+
+        db_mgr = DatabaseManager(str(tmp_path / "consecutive_test.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        repo.save_departments(
+            "2026/2027-1",
+            [Department(code="CHEM", name="Chemistry", bolum="CHEMISTRY")],
+        )
+
+        sch_html = """
+        <table>
+            <tr class="schtitle">
+                <td>Code.Sec</td><td>Desc.</td><td>Name</td><td>Cr.</td><td>Ects</td>
+                <td>Info</td><td>Instr.</td><td>Days</td><td>Hours</td><td>Delivery</td>
+                <td>Exam Loc.</td><td>Rooms</td><td>Exam Date</td><td>S.L.</td><td>Req.</td><td>Dept.</td>
+            </tr>
+            <tr class="schtd2">
+                <td>CHEM101.01</td>
+                <td><a href="#" onclick="javascript:window.open(&quot;/scripts/schedule/coursedescription.asp?course=CHEM101&amp;section=01&amp;term=2026/2027-1&quot;,&quot;schwin&quot;,&quot;width=820&quot;)">Desc.</a></td>
+                <td>GENERAL CHEMISTRY I</td><td>3</td><td>6</td>
+                <td><a href="#">Info</a></td><td>PROF A</td><td>M</td><td>1</td><td></td><td></td>
+                <td>NH101</td><td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        desc_html = (
+            '<a href="http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu">Course Description</a>'
+            '<a href="/scripts/instructor/coursedescriptions/2026-2027-1/CHEM10101.PDF">Download Syllabus of This Course</a>'
+        )
+
+        def _make_pdf(text: str) -> bytes:
+            stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("latin-1")
+            objs = [
+                b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+                b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+                f"4 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n",
+                b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            ]
+            buf = bytearray(b"%PDF-1.4\n")
+            offsets: list[int] = []
+            for obj in objs:
+                offsets.append(len(buf))
+                buf.extend(obj)
+            xref_offset = len(buf)
+            buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+            for off in offsets:
+                buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+            buf.extend(
+                f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+            )
+            return bytes(buf)
+
+        state = {
+            "pdf": _make_pdf("Syllabus v1"),
+            "catalog_desc": "Original chemistry description.",
+        }
+
+        def portal_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "schedule.aspx" in path:
+                return httpx.Response(
+                    200,
+                    content="<html><body>You could not pass the reCAPTCHA check</body></html>".encode("windows-1254"),
+                )
+            if "sch.asp" in path:
+                return httpx.Response(200, content=sch_html.encode("windows-1254"))
+            if "coursedescription.asp" in path:
+                return httpx.Response(200, content=desc_html.encode("windows-1254"))
+            if path.endswith("CHEM10101.PDF"):
+                return httpx.Response(200, content=state["pdf"], headers={"Content-Type": "application/pdf"})
+            return httpx.Response(404)
+
+        def catalog_handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if path == "/tr/pages/lisans-programlari/301":
+                return httpx.Response(200, text='<ul class="site-map-list-content2"><li><a href="/tr/pages/lisans-programlari/44">Kimya</a></li></ul>')
+            if path == "/tr/pages/lisans-programlari/44":
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<div class="accordion"><a>COURSE DESCRIPTIONS</a><div class="accordion-text">'
+                        f"<p><strong>CHEM 101 General Chemistry I (3+1+0) 3 ECTS 6</strong><br/>{state['catalog_desc']}</p>"
+                        "</div></div>"
+                    ),
+                )
+            return httpx.Response(200, text="<html><body></body></html>")
+
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(portal_handler), base_url=BASE_URL) as portal_http,
+            httpx.AsyncClient(transport=httpx.MockTransport(catalog_handler)) as cat_http,
+        ):
+            scraper_client = BounScraperClient(http_client=portal_http, min_jitter=0, max_jitter=0)
+            scheduler = ScrapeScheduler(
+                client=scraper_client,
+                repository=repo,
+                export_dir=tmp_path / "exports",
+                catalog_client=cat_http,
+            )
+
+            # Cycle 1: Initial ingestion
+            s1 = await scheduler.execute_scrape_cycle(term="2026/2027-1", export=True, dispatch_webhooks=False)
+            assert s1.status == RunStatus.COMPLETED
+            corpus_path = tmp_path / "exports" / "corpus_2026_2027-1.json"
+            assert corpus_path.is_file()
+            import json
+            corpus1 = json.loads(corpus_path.read_text(encoding="utf-8"))
+            assert len(corpus1) == 1
+            assert "Syllabus v1" in corpus1[0]["syllabus_text"]
+            assert "Original chemistry description." in corpus1[0]["catalog_text"]
+
+            # Cycle 2: Unchanged -> 0 deltas
+            s2 = await scheduler.execute_scrape_cycle(term="2026/2027-1", export=False, dispatch_webhooks=False)
+            assert s2.changes_detected == 0
+
+            # Cycle 3: Both syllabus PDF and catalog description change
+            state["pdf"] = _make_pdf("Syllabus v2 updated")
+            state["catalog_desc"] = "Updated chemistry description."
+            s3 = await scheduler.execute_scrape_cycle(term="2026/2027-1", export=True, dispatch_webhooks=False)
+            assert s3.changes_detected == 2
+            deltas = repo.get_deltas(term="2026/2027-1", run_id=s3.run_id)
+            assert {d.change_type for d in deltas} == {
+                ChangeType.SYLLABUS_CHANGED,
+                ChangeType.DESCRIPTION_CHANGED,
+            }
+            corpus3 = json.loads(corpus_path.read_text(encoding="utf-8"))
+            assert "Syllabus v2 updated" in corpus3[0]["syllabus_text"]
+            assert "Updated chemistry description." in corpus3[0]["catalog_text"]
+
+            await scheduler.aclose()
+
+    @pytest.mark.asyncio
+    async def test_partial_scrape_exports_canonical_db_with_nonnull_ids_and_single_catalog_crawl(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        db_mgr = DatabaseManager(str(tmp_path / "partial_export.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        term1 = "2026/2027-1"
+        term2 = "2026/2027-2"
+
+        # Seed prior good PHYS course in term1
+        prior_phys = Course(term=term1, department="PHYS", course_code="PHYS101", section="01", course_name="Physics I")
+        repo.save_departments(
+            term1,
+            [Department(code="CMPE", name="Computer Eng"), Department(code="PHYS", name="Physics")],
+        )
+        repo.save_courses_and_slots(term1, [prior_phys], scraped_departments=["PHYS"])
+
+        # Pipeline scrapes only CMPE and marks PHYS failed
+        partial_result = TermScrapeResult(
+            courses=[Course(term=term1, department="CMPE", course_code="CMPE150", section="01", course_name="Intro")],
+            departments=[Department(code="CMPE", name="Computer Eng"), Department(code="PHYS", name="Physics")],
+            succeeded_departments=["CMPE"],
+            failed_departments=["PHYS"],
+        )
+
+        scheduler = ScrapeScheduler(
+            repository=repo,
+            export_dir=tmp_path / "exports",
+            enable_catalog_crawl=True,
+        )
+
+        # stop() must clear next_run_time
+        scheduler.start()
+        await asyncio.sleep(0)
+        assert scheduler.get_status()["next_run_time"] is not None
+        await scheduler.stop()
+        assert scheduler.get_status()["next_run_time"] is None
+
+        catalog_calls = 0
+
+        async def fake_catalog(**kwargs):
+            nonlocal catalog_calls
+            catalog_calls += 1
+            return {}
+
+        async def fake_pipeline(*_args, **kwargs):
+            target_term = kwargs["term"]
+            if target_term == term1:
+                return partial_result
+            return TermScrapeResult(
+                courses=[Course(term=term2, department="CMPE", course_code="CMPE150", section="01", course_name="Intro")],
+                departments=[Department(code="CMPE", name="Computer Eng")],
+                succeeded_departments=["CMPE"],
+                failed_departments=[],
+            )
+
+        with (
+            patch("boun_scrape.scheduler.runner.scrape_term_pipeline", side_effect=fake_pipeline),
+            patch("boun_scrape.scheduler.runner.discover_terms", new=AsyncMock(return_value=[term1, term2])),
+            patch("boun_scrape.scheduler.runner.crawl_university_catalog", side_effect=fake_catalog),
+        ):
+            summaries = await scheduler.execute_all_terms_cycle(export=True, dispatch_webhooks=False)
+
+        assert len(summaries) == 2
+        assert summaries[0].status == RunStatus.PARTIAL
+        assert summaries[1].status == RunStatus.COMPLETED
+        # O(1) catalog crawl across both terms
+        assert catalog_calls == 1
+
+        corpus = json.loads((tmp_path / "exports" / "corpus_2026_2027-1.json").read_text(encoding="utf-8"))
+        by_code = {item["course_code"]: item for item in corpus}
+        # Prior PHYS course preserved in export and canonical id assigned
+        assert set(by_code.keys()) == {"CMPE150", "PHYS101"}
+        assert isinstance(by_code["CMPE150"]["id"], int)
+        assert isinstance(by_code["PHYS101"]["id"], int)
         await scheduler.aclose()
 

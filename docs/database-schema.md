@@ -60,85 +60,23 @@ This document details the SQLite database design, table definitions, indexes, PR
 +---------------------------------------+     +----------------------------------------+
 ```
 
-There is no foreign key from `course_deltas` to `scrape_runs`/`courses` at the schema level — `run_id` and `course_code`/`section` are plain text columns used for filtering, not enforced references. `courses` has no unique constraint on `(term, department, course_code, section)`; uniqueness per term is instead maintained procedurally — `save_courses_and_slots` deletes all rows for a term before re-inserting the freshly scraped set.
+`courses` maintains uniqueness per `(term, department, course_code, section)` via unique index `idx_courses_unique`. Department replacements in `save_courses_and_slots` / `persist_scrape_cycle` delete and re-insert rows scoped strictly to `scraped_departments` so transient failures or collapsed/quarantined departments never erase prior data.
 
 ---
 
 ## 2. Table Definitions (DDL)
 
-```sql
--- Departments table
-CREATE TABLE IF NOT EXISTS departments (
-    code TEXT NOT NULL,
-    name TEXT NOT NULL,
-    term TEXT NOT NULL,
-    url_bolum TEXT,
-    PRIMARY KEY(code, term)
-);
+See `SCHEMA_SQL` in `src/boun_scrape/storage/database.py` (8 tables):
+- `departments`: `(code, term)` PK, `name`, `url_bolum`, `cached_at`, `last_scraped_at`, `course_count`, `last_status` (`PENDING`, `COMPLETED`, `FAILED`, `QUARANTINED`), `last_error`.
+- `courses`: `id` AUTOINCREMENT PK, `term`, `department`, `course_code`, `section`, schedule/exam metadata, `desc_url`, `description_link_url`, `syllabus_url`, `syllabus_hash`, `catalog_hash`, `content_hash`, timestamps.
+- `course_syllabi`: `syllabus_url` PK, `content_type`, `byte_size`, `sha256`, `etag`, `last_modified`, `raw_content` BLOB, `extracted_text` TEXT, `fetched_at`.
+- `course_catalog_descriptions`: normalized `course_code` PK, `display_code`, `title`, `en_url`, `tr_url`, `en_text`, `tr_text`, `canonical_text`, `content_hash`, `updated_at`.
+- `course_slots`: `id` AUTOINCREMENT PK, `course_id` FK (`ON DELETE CASCADE`), `day`, `hour`, `room`, `slot_title`, `instructor`.
+- `scrape_runs`: `run_id` PK, `term`, `started_at`, `completed_at`, `total_departments`, `completed_departments`, `total_courses`, `total_slots`, `changes_detected`, `status` (`running`, `completed`, `partial`, `failed`), `error_message`.
+- `course_deltas`: `id` AUTOINCREMENT PK, `run_id`, `term`, `department`, `change_type`, `course_code`, `section`, `diff_fields`, `previous_data`, `current_data`, `created_at` (ISO UTC timestamp).
+- `quota_snapshots`: `id` AUTOINCREMENT PK, `term`, `course_code`, `section`, `quota_department`, `status`, `quota`, `current`, `quota_numeric`, `current_numeric`, `is_consent`, `is_unlimited`, `available`, `captured_at` (ISO UTC timestamp).
 
--- Courses table
-CREATE TABLE IF NOT EXISTS courses (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    term TEXT NOT NULL,
-    department TEXT NOT NULL,
-    course_code TEXT NOT NULL,
-    section TEXT NOT NULL,
-    course_name TEXT,
-    instructor TEXT,
-    credits REAL,
-    ects REAL,
-    delivery_method TEXT,
-    exam_location TEXT,
-    exam_date TEXT,
-    sl TEXT,
-    required_for TEXT,
-    departments TEXT,
-    content_hash TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- Course meeting slots table
-CREATE TABLE IF NOT EXISTS course_slots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-    day TEXT,
-    hour TEXT,
-    room TEXT,
-    slot_title TEXT,
-    instructor TEXT
-);
-
--- Scrape run summary table
-CREATE TABLE IF NOT EXISTS scrape_runs (
-    run_id TEXT PRIMARY KEY,
-    term TEXT,
-    started_at TIMESTAMP,
-    completed_at TIMESTAMP,
-    total_departments INTEGER DEFAULT 0,
-    total_courses INTEGER DEFAULT 0,
-    total_slots INTEGER DEFAULT 0,
-    changes_detected INTEGER DEFAULT 0,
-    status TEXT,
-    error_message TEXT
-);
-
--- Course change delta events table
-CREATE TABLE IF NOT EXISTS course_deltas (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    run_id TEXT,
-    term TEXT,
-    change_type TEXT,
-    course_code TEXT,
-    section TEXT,
-    diff_fields TEXT,
-    previous_data TEXT,
-    current_data TEXT,
-    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-```
-
-`change_type` values (see `domain/events.py:ChangeType`): `ADDED`, `REMOVED`, `MODIFIED`, `SLOTS_CHANGED`, `INSTRUCTOR_CHANGED`, `ROOM_CHANGED`.
+`change_type` values (`domain/events.py:ChangeType`): `ADDED`, `REMOVED`, `MODIFIED`, `SLOTS_CHANGED`, `INSTRUCTOR_CHANGED`, `ROOM_CHANGED`, `SYLLABUS_CHANGED`, `DESCRIPTION_CHANGED`.
 
 ---
 
@@ -173,22 +111,9 @@ There is no bulk-insert PRAGMA relaxation (no `synchronous = OFF` / `journal_mod
 
 ---
 
-## 5. Write Path: Atomic Term Replacement
+## 5. Write Path: Atomic Cycle Persistence
 
-`CourseRepository.save_courses_and_slots(term, courses)` (`storage/repository.py`) runs inside a single `DatabaseManager.transaction()`:
-
-```python
-with self.db.transaction() as conn:
-    conn.execute("DELETE FROM courses WHERE term = ?", (term,))  # cascades to course_slots
-    for course in courses:
-        content_hash = compute_course_hash(course)
-        cursor = conn.execute("INSERT INTO courses (...) VALUES (...)", (...))
-        course_id = cursor.lastrowid
-        if course.slots:
-            conn.executemany("INSERT INTO course_slots (...) VALUES (...)", [...])
-```
-
-Because this runs inside one transaction, a scrape cycle never leaves a term's data half-replaced — readers either see the old complete set or the new complete set, never a partial mix.
+`CourseRepository.persist_scrape_cycle(...)` (`storage/repository.py`) runs inside a single `DatabaseManager.transaction()`, persisting department metadata, failed/quarantined statuses, succeeded-department course/slot replacements (re-populating canonical `course.id` on every saved `Course`), dirty/changed `course_syllabi`, changed `course_catalog_descriptions`, and `course_deltas` atomically. If any write raises, the entire cycle rolls back cleanly.
 
 ---
 

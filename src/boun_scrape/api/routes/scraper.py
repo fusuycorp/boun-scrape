@@ -23,7 +23,6 @@ from boun_scrape.config import Settings
 from boun_scrape.domain.dto import (
     LogEntryDTO,
     MasterCoverageSummaryDTO,
-    ScrapeRunDTO,
     ScrapeStatusDTO,
     ScrapeTriggerRequest,
     ScheduleConfigDTO,
@@ -59,47 +58,47 @@ async def trigger_scrape(
             detail="A scrape cycle is already in progress.",
         )
 
-    if payload.all_terms:
-        scheduler.run_in_background(
-            scheduler.execute_all_terms_cycle(
-                export=payload.export,
-                dispatch_webhooks=payload.dispatch_webhooks,
-                capture_quota=payload.capture_quota,
-                target_departments=payload.departments,
-                skip_already_scraped=payload.skip_already_scraped,
-                failed_only=payload.failed_only,
-            )
-        )
-        return {
-            "status": "triggered",
-            "message": "All-terms scrape cycle started in background.",
-            "all_terms": True,
-            "failed_only": payload.failed_only,
-            "skip_already_scraped": payload.skip_already_scraped,
-        }
-
-    if payload.background:
-        scheduler.run_in_background(
-            scheduler.execute_scrape_cycle(
-                term=payload.term,
-                export=payload.export,
-                dispatch_webhooks=payload.dispatch_webhooks,
-                capture_quota=payload.capture_quota,
-                target_departments=payload.departments,
-                skip_already_scraped=payload.skip_already_scraped,
-                failed_only=payload.failed_only,
-            )
-        )
-        return {
-            "status": "triggered",
-            "message": "Scrape cycle started in background.",
-            "term": payload.term,
-            "departments": payload.departments,
-            "skip_already_scraped": payload.skip_already_scraped,
-            "failed_only": payload.failed_only,
-        }
-
     try:
+        if payload.all_terms:
+            scheduler.trigger_background_cycle(
+                lambda: scheduler.execute_all_terms_cycle(
+                    export=payload.export,
+                    dispatch_webhooks=payload.dispatch_webhooks,
+                    capture_quota=payload.capture_quota,
+                    target_departments=payload.departments,
+                    skip_already_scraped=payload.skip_already_scraped,
+                    failed_only=payload.failed_only,
+                )
+            )
+            return {
+                "status": "triggered",
+                "message": "All-terms scrape cycle started in background.",
+                "all_terms": True,
+                "failed_only": payload.failed_only,
+                "skip_already_scraped": payload.skip_already_scraped,
+            }
+
+        if payload.background:
+            scheduler.trigger_background_cycle(
+                lambda: scheduler.execute_scrape_cycle(
+                    term=payload.term,
+                    export=payload.export,
+                    dispatch_webhooks=payload.dispatch_webhooks,
+                    capture_quota=payload.capture_quota,
+                    target_departments=payload.departments,
+                    skip_already_scraped=payload.skip_already_scraped,
+                    failed_only=payload.failed_only,
+                )
+            )
+            return {
+                "status": "triggered",
+                "message": "Scrape cycle started in background.",
+                "term": payload.term,
+                "departments": payload.departments,
+                "skip_already_scraped": payload.skip_already_scraped,
+                "failed_only": payload.failed_only,
+            }
+
         summary = await scheduler.execute_scrape_cycle(
             term=payload.term,
             export=payload.export,

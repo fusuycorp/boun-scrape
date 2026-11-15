@@ -274,3 +274,48 @@ class TestCliApp:
             )
             assert result.exit_code == 0
             assert "No quota records returned" in result.stdout
+
+    def test_export_single_term_corpus_and_scrape_closes_client(
+        self, temp_db: str, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "exports_corpus"
+        result = runner.invoke(
+            app,
+            [
+                "export",
+                "--term",
+                "2024/2025-1",
+                "--format",
+                "corpus",
+                "--output-dir",
+                str(out_dir),
+                "--db",
+                temp_db,
+            ],
+        )
+        assert result.exit_code == 0
+        assert (out_dir / "corpus_2024_2025-1.json").exists()
+
+        # Verify scrape closes injected client cleanly
+        with (
+            patch("boun_scrape.cli.app.DatabaseManager"),
+            patch("boun_scrape.cli.app.BounScraperClient") as mock_client_cls,
+            patch("boun_scrape.cli.app.ScrapeScheduler") as mock_sched_cls,
+        ):
+            mock_client = mock_client_cls.return_value
+            mock_client.aclose = AsyncMock()
+            mock_sched = mock_sched_cls.return_value
+            mock_sched.aclose = AsyncMock()
+            mock_sched.execute_scrape_cycle = AsyncMock(
+                return_value=ScrapeRunSummary(
+                    run_id="r1",
+                    term="2024/2025-1",
+                    started_at="2026-01-01T00:00:00Z",
+                    completed_at="2026-01-01T00:01:00Z",
+                    status=RunStatus.COMPLETED,
+                )
+            )
+            res = runner.invoke(app, ["scrape", "--term", "2024/2025-1", "--no-export", "--no-webhooks"])
+            assert res.exit_code == 0
+            assert mock_sched_cls.call_args.kwargs["enable_catalog_crawl"] is True
+            mock_client.aclose.assert_awaited_once()

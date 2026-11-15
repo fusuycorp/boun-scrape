@@ -6,6 +6,10 @@ import pytest
 from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord
 from boun_scrape.scraper.parser import (
     extract_viewstate_and_semesters,
+    normalize_course_code,
+    parse_catalog_descriptions,
+    parse_catalog_index,
+    parse_course_description_page,
     parse_departments_from_html,
     parse_quota_from_html,
     parse_schedules_from_html,
@@ -495,3 +499,127 @@ class TestParseQuota:
         assert records[0].department == "PHYS"
         assert records[0].is_consent is True
         assert records[0].current_numeric == 3
+
+
+class TestDescAndCatalogParsers:
+    """Tests for Desc. popup URLs, intermediate description pages, and university catalog HTML."""
+
+    def test_parse_schedule_extracts_desc_window_open_url(self) -> None:
+        html = """
+        <table>
+            <tr class="schtitle">
+                <td>Code.Sec</td><td>Desc.</td><td>Name</td><td>Cr.</td><td>Ects</td>
+                <td>Info</td><td>Instr.</td><td>Days</td><td>Hours</td><td>Delivery</td>
+                <td>Exam Loc.</td><td>Rooms</td><td>Exam Date</td><td>S.L.</td><td>Req.</td><td>Dept.</td>
+            </tr>
+            <tr class="schtd2">
+                <td><font style="font-size:12px">CHEM100.01</font>&nbsp;</td>
+                <td><a href="#" onclick="javascript:window.open(&quot;/scripts/schedule/coursedescription.asp?course=CHEM100&amp;section=01&amp;term=2026/2027-1&quot;,&quot;schwin&quot;,&quot;width=820&quot;)">Desc.</a></td>
+                <td>ORIENTATION TO CHEMISTRY&nbsp;</td>
+                <td>1&nbsp;</td><td>2&nbsp;</td>
+                <td><a href="#" onclick="javascript:showQuota('CHEM','100','01','2026/2027-1');">Info</a>&nbsp;</td>
+                <td>AYŞE NEREN ÖKTE&nbsp;</td>
+                <td>M&nbsp;</td><td>8&nbsp;</td><td> &nbsp;</td><td> &nbsp;</td>
+                <td><span>NH 102</span>&nbsp;</td>
+                <td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="CHEM")
+        assert len(courses) == 1
+        c = courses[0]
+        assert c.course_code == "CHEM100"
+        assert c.section == "01"
+        assert c.desc_url == "/scripts/schedule/coursedescription.asp?course=CHEM100&section=01&term=2026/2027-1"
+        assert c.instructor == "AYŞE NEREN ÖKTE"
+        assert len(c.slots) == 1
+        assert c.slots[0].room == "NH 102"
+
+    def test_parse_course_description_page_with_and_without_syllabus(self) -> None:
+        html_with_syl = """
+        <table>
+          <tr><td><a href="http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu" target="_blank">Course Description</a></td></tr>
+          <tr><td><a href="/scripts/instructor/coursedescriptions/2026-2027-1/CHEM10101.PDF" target="_new">Download Syllabus of This Course</a></td></tr>
+        </table>
+        """
+        desc_link, syl_link = parse_course_description_page(html_with_syl)
+        assert desc_link == "http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu"
+        assert syl_link == "/scripts/instructor/coursedescriptions/2026-2027-1/CHEM10101.PDF"
+
+        html_no_syl = """
+        <table>
+          <tr><td><a href="http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu">Course Description</a></td></tr>
+        </table>
+        """
+        desc_link2, syl_link2 = parse_course_description_page(html_no_syl)
+        assert desc_link2 == "http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu"
+        assert syl_link2 == ""
+
+    def test_parse_catalog_index_and_descriptions(self) -> None:
+        index_html = """
+        <ul class="site-map-list-content2">
+            <li><a href="/tr/pages/lisans-programlari/44">Kimya Bölümü</a></li>
+            <li><a href="https://bogazici.edu.tr/tr/pages/lisans-programlari/44">Dup</a></li>
+            <li><a href="/tr/pages/lisansustu-programlari/374">Bilişsel Bilim</a></li>
+        </ul>
+        """
+        links = parse_catalog_index(index_html)
+        assert links == [
+            ("Kimya Bölümü", "https://bogazici.edu.tr/tr/pages/lisans-programlari/44"),
+            ("Bilişsel Bilim", "https://bogazici.edu.tr/tr/pages/lisansustu-programlari/374"),
+        ]
+
+        dept_html = """
+        <div class="accordion"><a>UNDERGRADUATE PROGRAM</a><div class="accordion-text"><p>Curriculum table</p></div></div>
+        <div class="accordion"><a>COURSE DESCRIPTION</a>
+            <div class="accordion-text flex-col">
+                <p><strong>CHEM 100 Orientation to Chemistry (1+0+0) 1 ECTS 2<br/>
+                (Kimyaya Yönlendirme)</strong><br/>
+                A general overview of Chemistry and lab safety.</p>
+                <p><!--<p><strong>CHEM 999 Old Commented Course (3+0+0) 3 ECTS 5</strong><br/>Ignored.</p>--></p>
+                <p><strong>COGS 500 Introduction to Cognitive Science (3+0+0) 3 ECTS 6</strong><br/>
+                Interdisciplinary study of mind.</p>
+            </div>
+        </div>
+        """
+        entries = parse_catalog_descriptions(dept_html)
+        assert len(entries) == 2
+        assert entries[0][0] == "CHEM100"
+        assert entries[0][1] == "CHEM 100"
+        assert entries[0][2] == "Orientation to Chemistry"
+        assert "A general overview of Chemistry" in entries[0][3]
+        assert entries[1][0] == "COGS500"
+        assert normalize_course_code(" chem 101 ") == "CHEM101"
+
+    def test_parse_turkish_uppercase_catalog_headers_and_h4(self) -> None:
+        html = """
+        <div class="accordion">
+            <div class="icon">+</div>
+            <h4>DERS TANIMLARI VE İÇERİKLERİ</h4>
+            <div class="accordion-text">
+                <p><strong>PHYS 101 Physics I (3+0+2) 4 ECTS 6</strong><br/>
+                Mekanik ve termodinamik temel kavramları.</p>
+            </div>
+        </div>
+        <div class="accordion">
+            <a>ÖĞRETİM PLANI</a>
+            <div class="accordion-text">
+                <p><strong>PHYS 999 Curriculum Row</strong></p>
+            </div>
+        </div>
+        """
+        entries = parse_catalog_descriptions(html)
+        assert len(entries) == 1
+        assert entries[0][0] == "PHYS101"
+        assert "Mekanik ve termodinamik" in entries[0][3]
+
+    def test_parse_course_description_page_turkish_uppercase_labels(self) -> None:
+        html = """
+        <table>
+          <tr><td><a href="https://bogazici.edu.tr/tr/ders-tanimi">DERS TANIMI</a></td></tr>
+          <tr><td><a href="/scripts/instructor/FIZ101.PDF">DERS İZLENCESİ İNDİR</a></td></tr>
+        </table>
+        """
+        desc_link, syl_link = parse_course_description_page(html)
+        assert desc_link == "https://bogazici.edu.tr/tr/ders-tanimi"
+        assert syl_link == "/scripts/instructor/FIZ101.PDF"

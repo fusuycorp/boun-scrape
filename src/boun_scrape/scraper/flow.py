@@ -208,35 +208,15 @@ async def fetch_department_schedule(
     )
 
 
-async def scrape_term_pipeline(
+async def _resolve_pipeline_departments(
     client: BounScraperClient,
     term: str,
-    progress_callback: (
-        Callable[[int, int, Department, list[Course]], Any] | None
-    ) = None,
-    concurrency: int = 10,
-    cached_departments: list[Department] | None = None,
-    target_departments: list[str] | None = None,
-    skip_already_scraped: bool = False,
-    completed_department_codes: set[str] | None = None,
-) -> TermScrapeResult:
-    """Execute end-to-end term scraping pipeline with concurrency rate-limiting.
-
-    Args:
-        client: The scraper client instance.
-        term: Term string identifier (e.g. '2024/2025-1').
-        progress_callback: Callback invoked when a department completes:
-            (completed_count, total_count, department, courses).
-        concurrency: Maximum number of concurrent department requests.
-        cached_departments: Optional pre-cached department list to fallback to if
-            live department discovery fails (e.g. unauthenticated / no cookies).
-        target_departments: Optional subset of department codes to scrape.
-        skip_already_scraped: If True, bypass departments in completed_department_codes.
-        completed_department_codes: Optional set of already-scraped department codes.
-
-    Returns:
-        TermScrapeResult with aggregated courses and per-department success/failure tracking.
-    """
+    cached_departments: list[Department] | None,
+    target_departments: list[str] | None,
+    skip_already_scraped: bool,
+    completed_department_codes: set[str] | None,
+) -> list[Department]:
+    """Fetch and filter the list of target departments for scrape_term_pipeline."""
     departments: list[Department] = []
     fetch_error: Exception | None = None
     try:
@@ -270,7 +250,6 @@ async def scrape_term_pipeline(
                 for code, name in DEFAULT_KNOWN_DEPARTMENT_CODES
             ]
 
-    # Filter departments by target list or skip already scraped
     if target_departments:
         target_set = {d.upper().strip() for d in target_departments}
         departments = [d for d in departments if d.code.upper() in target_set]
@@ -285,117 +264,197 @@ async def scrape_term_pipeline(
             )
             departments = [d for d in departments if d.code not in completed_department_codes]
 
+    return departments
+
+
+def _partition_dept_results(
+    departments: list[Department],
+    results: list[list[Course] | BaseException],
+) -> tuple[list[Course], list[tuple[Department, BaseException]], list[str], list[str]]:
+    """Separate succeeded department courses from failures."""
+    all_courses: list[Course] = []
+    failures: list[tuple[Department, BaseException]] = []
+    succeeded: list[str] = []
+    failed: list[str] = []
+    for dept, result in zip(departments, results):
+        if isinstance(result, BaseException):
+            failures.append((dept, result))
+            failed.append(dept.code)
+            continue
+        all_courses.extend(result)
+        succeeded.append(dept.code)
+    return all_courses, failures, succeeded, failed
+
+
+class _TermScrapeExecutor:
+    """State holder for a concurrent term crawl with non-blocking canary circuit breaking."""
+
+    def __init__(
+        self,
+        client: BounScraperClient,
+        term: str,
+        total_depts: int,
+        concurrency: int,
+        progress_callback: Callable[[int, int, Department, list[Course]], Any] | None,
+    ) -> None:
+        self.client = client
+        self.term = term
+        self.total_depts = total_depts
+        self.progress_callback = progress_callback
+        self.completed_count = 0
+        self.lock = asyncio.Lock()
+        self.sem = asyncio.Semaphore(concurrency)
+        self.consecutive_failures = 0
+        self.circuit_breaker_tripped = False
+        self.canary_in_flight = False
+        self.failure_lock = asyncio.Lock()
+
+    async def handle_failure_with_canary(self) -> None:
+        """Track consecutive department failures and run root canary outside the lock."""
+        should_probe = False
+        async with self.failure_lock:
+            self.consecutive_failures += 1
+            if (
+                self.consecutive_failures >= 2
+                and not self.circuit_breaker_tripped
+                and not self.canary_in_flight
+            ):
+                self.canary_in_flight = True
+                should_probe = True
+                logger.warning(
+                    "Encountered %d consecutive department failures for term %s; checking portal root canary...",
+                    self.consecutive_failures,
+                    self.term,
+                )
+        if not should_probe:
+            return
+        try:
+            canary_ok = await check_portal_canary(self.client)
+        finally:
+            async with self.failure_lock:
+                self.canary_in_flight = False
+        if not canary_ok:
+            async with self.failure_lock:
+                self.circuit_breaker_tripped = True
+            logger.error(
+                "Portal root canary probe failed! Tripping circuit breaker — registration portal is HARD DOWN."
+            )
+
+    async def scrape_single_dept(self, dept: Department) -> list[Course]:
+        """Scrape a single department under semaphore concurrency and circuit breaker guard."""
+        if self.circuit_breaker_tripped:
+            raise BounHttpError("Circuit breaker active: registration portal is hard down")
+
+        async with self.sem:
+            if self.circuit_breaker_tripped:
+                raise BounHttpError("Circuit breaker active: registration portal is hard down")
+            try:
+                courses = await fetch_department_schedule(self.client, self.term, dept)
+                async with self.failure_lock:
+                    self.consecutive_failures = 0
+            except BaseException:
+                await self.handle_failure_with_canary()
+                raise
+
+            async with self.lock:
+                self.completed_count += 1
+                current_completed = self.completed_count
+
+            if self.progress_callback is not None:
+                cb_res = self.progress_callback(current_completed, self.total_depts, dept, courses)
+                if inspect.isawaitable(cb_res):
+                    await cb_res
+            return courses
+
+
+async def _run_secondary_retry_sweep(
+    executor: _TermScrapeExecutor,
+    term: str,
+    failures: list[tuple[Department, BaseException]],
+    all_courses: list[Course],
+    succeeded_departments: list[str],
+    failed_departments: list[str],
+) -> tuple[list[tuple[Department, BaseException]], list[str]]:
+    """Retry transiently failed departments once after a brief backoff."""
+    retry_candidates = [dept for dept, _ in failures]
+    logger.info(
+        "Performing secondary retry sweep for %d failed departments in term %s...",
+        len(retry_candidates),
+        term,
+    )
+    await asyncio.sleep(1.0)
+    retry_results = await asyncio.gather(
+        *[executor.scrape_single_dept(d) for d in retry_candidates],
+        return_exceptions=True,
+    )
+    recovered_depts: set[str] = set()
+    for dept, res in zip(retry_candidates, retry_results):
+        if not isinstance(res, BaseException):
+            all_courses.extend(res)
+            succeeded_departments.append(dept.code)
+            recovered_depts.add(dept.code)
+            logger.info("Department %s recovered on secondary retry sweep", dept.code)
+    if not recovered_depts:
+        return failures, failed_departments
+    return (
+        [f for f in failures if f[0].code not in recovered_depts],
+        [code for code in failed_departments if code not in recovered_depts],
+    )
+
+
+async def scrape_term_pipeline(
+    client: BounScraperClient,
+    term: str,
+    progress_callback: (
+        Callable[[int, int, Department, list[Course]], Any] | None
+    ) = None,
+    concurrency: int = 10,
+    cached_departments: list[Department] | None = None,
+    target_departments: list[str] | None = None,
+    skip_already_scraped: bool = False,
+    completed_department_codes: set[str] | None = None,
+) -> TermScrapeResult:
+    """Execute end-to-end term scraping pipeline with concurrency rate-limiting."""
+    departments = await _resolve_pipeline_departments(
+        client,
+        term,
+        cached_departments,
+        target_departments,
+        skip_already_scraped,
+        completed_department_codes,
+    )
     if not departments:
         logger.info("No departments remaining to scrape for term %s after filters", term)
         return TermScrapeResult(
             courses=[], departments=[], succeeded_departments=[], failed_departments=[]
         )
 
-    total_depts = len(departments)
-    completed_count = 0
-    lock = asyncio.Lock()
-    sem = asyncio.Semaphore(concurrency)
-
-    consecutive_failures = 0
-    circuit_breaker_tripped = False
-    failure_lock = asyncio.Lock()
-
-    async def _scrape_single_dept(dept: Department) -> list[Course]:
-        nonlocal completed_count, consecutive_failures, circuit_breaker_tripped
-        if circuit_breaker_tripped:
-            raise BounHttpError("Circuit breaker active: registration portal is hard down")
-
-        async with sem:
-            if circuit_breaker_tripped:
-                raise BounHttpError("Circuit breaker active: registration portal is hard down")
-
-            try:
-                courses = await fetch_department_schedule(client, term, dept)
-                async with failure_lock:
-                    consecutive_failures = 0
-            except BaseException as exc:
-                async with failure_lock:
-                    consecutive_failures += 1
-                    if consecutive_failures >= 2 and not circuit_breaker_tripped:
-                        logger.warning(
-                            "Encountered %d consecutive department failures for term %s; checking portal root canary...",
-                            consecutive_failures,
-                            term,
-                        )
-                        canary_ok = await check_portal_canary(client)
-                        if not canary_ok:
-                            circuit_breaker_tripped = True
-                            logger.error(
-                                "Portal root canary probe failed! Tripping circuit breaker — registration portal is HARD DOWN."
-                            )
-                raise exc
-
-            async with lock:
-                completed_count += 1
-                current_completed = completed_count
-
-            if progress_callback is not None:
-                cb_res = progress_callback(
-                    current_completed, total_depts, dept, courses
-                )
-                if inspect.isawaitable(cb_res):
-                    await cb_res
-
-            return courses
-
+    executor = _TermScrapeExecutor(client, term, len(departments), concurrency, progress_callback)
     results = await asyncio.gather(
-        *[_scrape_single_dept(d) for d in departments], return_exceptions=True
+        *[executor.scrape_single_dept(d) for d in departments], return_exceptions=True
     )
-
-    if circuit_breaker_tripped:
+    if executor.circuit_breaker_tripped:
         raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
 
-    all_courses: list[Course] = []
-    failures: list[tuple[Department, BaseException]] = []
-    succeeded_departments: list[str] = []
-    failed_departments: list[str] = []
-    for dept, result in zip(departments, results):
-        if isinstance(result, BaseException):
-            failures.append((dept, result))
-            failed_departments.append(dept.code)
-            continue
-        all_courses.extend(result)
-        succeeded_departments.append(dept.code)
+    all_courses, failures, succeeded_departments, failed_departments = _partition_dept_results(
+        departments, list(results)
+    )
 
-    if failures and not circuit_breaker_tripped:
-        retry_candidates = [dept for dept, _ in failures]
-        logger.info(
-            "Performing secondary retry sweep for %d failed departments in term %s...",
-            len(retry_candidates),
-            term,
+    if failures and not executor.circuit_breaker_tripped:
+        failures, failed_departments = await _run_secondary_retry_sweep(
+            executor, term, failures, all_courses, succeeded_departments, failed_departments
         )
-        await asyncio.sleep(1.0)
-        retry_results = await asyncio.gather(
-            *[_scrape_single_dept(d) for d in retry_candidates],
-            return_exceptions=True,
-        )
-        recovered_depts: set[str] = set()
-        for dept, res in zip(retry_candidates, retry_results):
-            if not isinstance(res, BaseException):
-                all_courses.extend(res)
-                succeeded_departments.append(dept.code)
-                recovered_depts.add(dept.code)
-                logger.info("Department %s recovered on secondary retry sweep", dept.code)
-        if recovered_depts:
-            failures = [f for f in failures if f[0].code not in recovered_depts]
-            failed_departments = [code for code in failed_departments if code not in recovered_depts]
 
     if failures:
         logger.warning(
             "%d/%d departments failed to scrape for term %s: %s",
             len(failures),
-            total_depts,
+            len(departments),
             term,
             ", ".join(f"{dept.code}: {exc}" for dept, exc in failures),
         )
-        if total_depts > 0 and len(failures) == total_depts:
-            first_exc = failures[0][1]
-            raise first_exc
+        if len(failures) == len(departments):
+            raise failures[0][1]
 
     return TermScrapeResult(
         courses=all_courses,

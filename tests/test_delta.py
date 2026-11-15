@@ -195,3 +195,31 @@ class TestDeltaEngine:
         # Should be 0 deltas because CMPE didn't change, and MATH is excluded from diff
         assert len(deltas) == 0
 
+    def test_delta_syllabus_and_catalog_description_changes(self) -> None:
+        c_old = _make_sample_course()
+        c_old.desc_url = "/scripts/schedule/coursedescription.asp?course=CMPE150&section=01&term=2024/2025-1"
+        c_old.description_link_url = "http://www.bogazici.edu.tr/tr-TR/Content/Akademik/Lisans_Katalogu"
+        c_old.syllabus_url = "https://registration.bogazici.edu.tr/scripts/instructor/coursedescriptions/2024-2025-1/CMPE15001.PDF"
+        c_old.syllabus_hash = "hash_syl_v1"
+        c_old.catalog_hash = "hash_cat_v1"
+
+        c_same = _make_sample_course()
+        c_same.desc_url = c_old.desc_url
+        c_same.description_link_url = c_old.description_link_url
+        c_same.syllabus_url = c_old.syllabus_url
+        c_same.syllabus_hash = "hash_syl_v1"
+        c_same.catalog_hash = "hash_cat_v1"
+
+        assert compute_deltas([c_old], [c_same], run_id="r1", term="2024/2025-1") == []
+
+        c_new = _make_sample_course()
+        c_new.desc_url = c_old.desc_url
+        c_new.description_link_url = c_old.description_link_url
+        c_new.syllabus_url = c_old.syllabus_url
+        c_new.syllabus_hash = "hash_syl_v2"
+        c_new.catalog_hash = "hash_cat_v2"
+
+        deltas = compute_deltas([c_old], [c_new], run_id="r2", term="2024/2025-1")
+        change_types = {d.change_type for d in deltas}
+        assert change_types == {ChangeType.SYLLABUS_CHANGED, ChangeType.DESCRIPTION_CHANGED}
+
