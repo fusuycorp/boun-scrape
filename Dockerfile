@@ -19,6 +19,8 @@ FROM python:3.12-slim AS runner
 
 WORKDIR /app
 
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+
 # Create unprivileged user and directories for persistent storage and exports
 RUN groupadd -g 10001 appuser && \
     useradd -u 10001 -g appuser -d /app -s /sbin/nologin appuser && \
