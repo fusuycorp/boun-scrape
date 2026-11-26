@@ -68,9 +68,8 @@ class Settings(BaseSettings):
             dev_password = secrets.token_urlsafe(12)
             self.admin_password_hash = bcrypt.hashpw(dev_password.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
             logger.warning(
-                "ADMIN_PASSWORD_HASH not set; generated an ephemeral development-only admin password: %s "
-                "(user=%s). Set ADMIN_PASSWORD_HASH explicitly in production.",
-                dev_password,
+                "ADMIN_PASSWORD_HASH not set; generated an ephemeral development-only password hash for user=%s. "
+                "Set ADMIN_PASSWORD_HASH explicitly in production.",
                 self.admin_user,
             )
 
@@ -105,6 +104,7 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in v_str.split(",") if origin.strip()]
         if isinstance(v, list):
             return [str(x).strip() for x in v if str(x).strip()]
+        return []
     @field_validator("webhook_urls", mode="before")
     @classmethod
     def parse_webhook_urls(cls, v: Any) -> list[str]:

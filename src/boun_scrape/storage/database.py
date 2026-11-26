@@ -202,11 +202,19 @@ class DatabaseManager:
 
     @contextmanager
     def transaction(self) -> Generator[sqlite3.Connection, None, None]:
-        """Context manager yielding a connection within a commit/rollback transaction."""
+        """Context manager yielding a connection within an IMMEDIATE commit/rollback transaction."""
         conn = self.get_connection()
+        conn.isolation_level = None
         try:
-            with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 yield conn
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -257,7 +265,7 @@ class DatabaseManager:
                       AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
                       AND prev.room IS NOT NULL
                       AND prev.room != ''
-                      AND prev.room != 'N/A'
+                      AND upper(prev.room) NOT IN ('N/A', 'TBA')
                       AND (
                           course_slots.slot_title IS NULL
                           OR prev.slot_title IS NULL
@@ -268,7 +276,7 @@ class DatabaseManager:
                     ORDER BY prev.id DESC
                     LIMIT 1
                 )
-                WHERE (room IS NULL OR room = '' OR room = 'N/A')
+                WHERE (room IS NULL OR room = '' OR upper(room) = 'N/A')
                   AND cast(hour AS INTEGER) > 0
                   AND EXISTS (
                       SELECT 1
@@ -278,7 +286,7 @@ class DatabaseManager:
                         AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
                         AND prev.room IS NOT NULL
                         AND prev.room != ''
-                        AND prev.room != 'N/A'
+                        AND upper(prev.room) NOT IN ('N/A', 'TBA')
                         AND (
                             course_slots.slot_title IS NULL
                             OR prev.slot_title IS NULL
@@ -288,7 +296,7 @@ class DatabaseManager:
                         )
                   )
             """
-            for _ in range(3):
+            for _ in range(14):
                 if conn.execute(slot_forward_fill_sql).rowcount <= 0:
                     break
             conn.commit()
@@ -424,38 +432,46 @@ class DatabaseManager:
         course_id_row = col_info.get("course_id")
         return course_id_row is not None and course_id_row["notnull"] == 1
 
+    _COURSE_SLOTS_FK_MIGRATION_STMTS: tuple[str, ...] = (
+        """
+        CREATE TABLE IF NOT EXISTS course_slots_new (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+            day TEXT,
+            hour TEXT,
+            room TEXT,
+            slot_title TEXT,
+            instructor TEXT
+        )
+        """,
+        """
+        INSERT OR IGNORE INTO course_slots_new (id, course_id, day, hour, room, slot_title, instructor)
+            SELECT id, course_id, day, hour, room, slot_title, instructor FROM course_slots
+        """,
+        "DROP TABLE course_slots",
+        "ALTER TABLE course_slots_new RENAME TO course_slots",
+        "CREATE INDEX IF NOT EXISTS idx_course_slots_course_id ON course_slots(course_id)",
+        "CREATE INDEX IF NOT EXISTS idx_course_slots_day_hour ON course_slots(day, hour)",
+    )
+
+    def _run_fk_migration_tx(self, conn: sqlite3.Connection) -> None:
+        if not self._begin_immediate_with_retry(conn):
+            return
+        for stmt in self._COURSE_SLOTS_FK_MIGRATION_STMTS:
+            conn.execute(stmt)
+        if conn.in_transaction:
+            conn.execute("COMMIT")
+        violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            logger.warning("course_slots FK migration: %d violations after rebuild (best-effort)", len(violations))
+
     def _migrate_course_slots_fk(self, conn: sqlite3.Connection) -> None:
         """Recreate course_slots with correct ON DELETE CASCADE if legacy FK detected."""
         if self._has_valid_course_slots_fk(conn):
             return
         try:
             conn.execute("PRAGMA foreign_keys = OFF")
-            if not self._begin_immediate_with_retry(conn):
-                return
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS course_slots_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
-                    day TEXT,
-                    hour TEXT,
-                    room TEXT,
-                    slot_title TEXT,
-                    instructor TEXT
-                );
-                INSERT OR IGNORE INTO course_slots_new (id, course_id, day, hour, room, slot_title, instructor)
-                    SELECT id, course_id, day, hour, room, slot_title, instructor FROM course_slots;
-                DROP TABLE course_slots;
-                ALTER TABLE course_slots_new RENAME TO course_slots;
-                CREATE INDEX IF NOT EXISTS idx_course_slots_course_id ON course_slots(course_id);
-                CREATE INDEX IF NOT EXISTS idx_course_slots_day_hour ON course_slots(day, hour);
-                """
-            )
-            if conn.in_transaction:
-                conn.execute("COMMIT")
-            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
-            if violations:
-                logger.warning("course_slots FK migration: %d violations after rebuild (best-effort)", len(violations))
+            self._run_fk_migration_tx(conn)
         except sqlite3.OperationalError as exc:
             if "no transaction" in str(exc).lower():
                 logger.warning("course_slots FK migration commit benign: %s", exc)

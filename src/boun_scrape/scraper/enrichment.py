@@ -117,6 +117,16 @@ def _normalize_text(raw_text: str) -> str:
     return "\n".join(line for line in lines if line).strip()
 
 
+def _decode_html_bytes(raw_bytes: bytes) -> str:
+    """Decode HTML bytes trying UTF-8 first, falling back to Turkish windows-1254 before replacement."""
+    for encoding in ("utf-8", "windows-1254"):
+        try:
+            return raw_bytes.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def extract_text_from_bytes(
     raw_bytes: bytes, content_type: str = "", url: str = ""
 ) -> str:
@@ -142,7 +152,7 @@ def extract_text_from_bytes(
 
     if "html" in ctype or url_lower.endswith((".htm", ".html", ".asp", ".aspx")):
         try:
-            decoded = raw_bytes.decode("utf-8", errors="replace")
+            decoded = _decode_html_bytes(raw_bytes)
             soup = BeautifulSoup(decoded, "html.parser")
             for tag in soup(["script", "style"]):
                 tag.decompose()
@@ -152,7 +162,7 @@ def extract_text_from_bytes(
             return ""
 
     if ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
-        return _normalize_text(raw_bytes.decode("utf-8", errors="replace"))
+        return _normalize_text(_decode_html_bytes(raw_bytes))
 
     return ""
 
@@ -183,7 +193,7 @@ async def _fetch_desc_pages(
                 resp = await client.get(abs_desc_url)
                 desc_link, syl_link = parse_course_description_page(resp.text)
                 if syl_link:
-                    syl_link = _resolve_url(client.base_url, syl_link)
+                    syl_link = urllib.parse.urljoin(abs_desc_url, syl_link.strip())
                 desc_results[abs_desc_url] = (desc_link, syl_link)
             except (RecaptchaBlockedError, SessionExpiredError):
                 raise
@@ -555,17 +565,28 @@ async def crawl_university_catalog(
     existing = dict(existing_catalog_by_code or {})
     sem = asyncio.Semaphore(max(1, concurrency))
     owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+    client = http_client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
     async def _fetch_text(url: str) -> str | None:
         async with sem:
             try:
-                resp = await client.get(url)
-                if resp.status_code >= 400:
-                    logger.warning("Catalog page %s returned HTTP %s", url, resp.status_code)
-                    return None
-                return resp.text
-            except httpx.HTTPError as exc:
+                current_url = await validate_external_url(url, resolve_dns=owns_client)
+                for _ in range(MAX_EXTERNAL_REDIRECTS + 1):
+                    resp = await client.get(current_url, follow_redirects=False)
+                    if resp.status_code in _REDIRECT_STATUS_CODES:
+                        location = resp.headers.get("location")
+                        if not location:
+                            return None
+                        next_url = urllib.parse.urljoin(current_url, location.strip())
+                        current_url = await validate_external_url(next_url, resolve_dns=owns_client)
+                        continue
+                    if resp.status_code >= 400:
+                        logger.warning("Catalog page %s returned HTTP %s", current_url, resp.status_code)
+                        return None
+                    return resp.text
+                logger.warning("Catalog page %s exceeded max redirects", url)
+                return None
+            except (httpx.HTTPError, ValueError) as exc:
                 logger.warning("Failed fetching catalog URL %s: %s", url, exc)
                 return None
 

@@ -21,6 +21,7 @@ class ChangeType(StrEnum):
 class CourseDeltaEvent:
     """Represents a detected change between consecutive course snapshots."""
 
+    id: int | None = None
     change_type: ChangeType
     term: str
     department: str

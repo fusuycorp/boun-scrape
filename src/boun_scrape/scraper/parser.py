@@ -198,8 +198,11 @@ def _build_column_index_map(soup: BeautifulSoup) -> dict[str, int]:
         if matched and matched not in col_map:
             col_map[matched] = idx
 
+    used_indices = set(col_map.values())
     for key, def_idx in _DEFAULT_COLUMN_MAP.items():
-        col_map.setdefault(key, def_idx)
+        if key not in col_map and def_idx not in used_indices:
+            col_map[key] = def_idx
+            used_indices.add(def_idx)
 
     return col_map
 
@@ -211,6 +214,22 @@ def _get_cell_text(tds: list[Tag], col_idx: int | None, default: str = "", separ
     if separator:
         return tds[col_idx].get_text(separator, strip=True)
     return tds[col_idx].get_text(strip=True)
+
+
+def _extract_delimited_cell(tds: list[Tag], col_idx: int | None, br_replacement: str) -> str:
+    """Extract cell text preserving literal delimiters while converting <br> tags without duplicating separators."""
+    if col_idx is None or col_idx >= len(tds):
+        return ""
+    parts: list[str] = []
+    for node in tds[col_idx].descendants:
+        if isinstance(node, Tag):
+            if node.name == "br":
+                parts.append(br_replacement)
+        else:
+            text = str(node).replace("\xa0", " ")
+            if text:
+                parts.append(text)
+    return "".join(parts).strip()
 
 
 _WINDOW_OPEN_RE = re.compile(r"""window\.open\(\s*["']([^"']+)["']""", re.IGNORECASE)
@@ -272,10 +291,14 @@ def parse_schedules_from_html(
 
         code_sec = _get_cell_text(tds, col_map.get("code_sec"))
         slot_title = _get_cell_text(tds, col_map.get("name"))
-        instructor = _get_cell_text(tds, col_map.get("instructor"))
+        instructor = ", ".join(
+            part.strip()
+            for part in _extract_delimited_cell(tds, col_map.get("instructor"), ", ").split(",")
+            if part.strip()
+        )
         days_str = _get_cell_text(tds, col_map.get("days"))
         hours_str = _get_cell_text(tds, col_map.get("hours"))
-        rooms_raw = _get_cell_text(tds, col_map.get("rooms"), separator=" | ")
+        rooms_raw = _extract_delimited_cell(tds, col_map.get("rooms"), "|")
         slots = build_slots(
             day_str=days_str,
             hour_str=hours_str,

@@ -416,7 +416,7 @@ class TestRelationalJoinInGetCoursesByTerm:
         repo.save_courses_and_slots("2026-B", [course_b])
 
         # Manually insert an orphaned slot with course_id=999999 (non-existent)
-        with db.transaction() as conn:
+        with db.connection() as conn:
             conn.execute("PRAGMA foreign_keys = OFF;")
             conn.execute(
                 """
@@ -424,6 +424,7 @@ class TestRelationalJoinInGetCoursesByTerm:
                 VALUES (999999, 'F', '5', 'ORPHAN_ROOM', 'Ghost Slot', 'Ghost')
                 """
             )
+            conn.commit()
             conn.execute("PRAGMA foreign_keys = ON;")
 
         # Fetch Term A: should only have PHYS101 with 1 slot

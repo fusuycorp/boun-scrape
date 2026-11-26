@@ -24,7 +24,16 @@ from boun_scrape.storage.repository import CourseRepository
 
 router = APIRouter(tags=["Feeds"], dependencies=[Depends(feeds_rate_limit_dep)])
 
-_export_async_lock = asyncio.Lock()
+_export_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_export_lock() -> asyncio.Lock:
+    loop_id = id(asyncio.get_running_loop())
+    lock = _export_locks.get(loop_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _export_locks[loop_id] = lock
+    return lock
 
 FORMAT_MEDIA_TYPES: dict[str, tuple[str, str]] = {
     "json": ("application/json", "json"),
@@ -62,6 +71,7 @@ def get_deltas(
     department: str | None = Query(default=None, description="Filter deltas by department code"),
     run_id: str | None = Query(default=None, description="Filter deltas by specific scrape run ID"),
     after_timestamp: str | None = Query(default=None, description="Only return deltas created strictly after this timestamp"),
+    after_id: int | None = Query(default=None, ge=0, description="Tiebreaker row ID for keyset pagination with after_timestamp"),
     since: str | None = Query(default=None, description="Only return deltas created on or after this timestamp"),
     until: str | None = Query(default=None, description="Only return deltas created on or before this timestamp"),
     order: str = Query(default="desc", pattern="^(asc|desc|ASC|DESC)$", description="Sort order by timestamp (asc or desc)"),
@@ -73,6 +83,7 @@ def get_deltas(
         department=department,
         run_id=run_id,
         after_timestamp=after_timestamp,
+        after_id=after_id,
         since=since,
         until=until,
         order=order,
@@ -81,7 +92,7 @@ def get_deltas(
     dtos = [delta_to_dto(d) for d in deltas]
 
     if dtos:
-        summary = f"deltas:{len(dtos)}:{dtos[0].timestamp}:{dtos[-1].timestamp}"
+        summary = f"deltas:{len(dtos)}:{dtos[0].id}:{dtos[0].timestamp}:{dtos[-1].id}:{dtos[-1].timestamp}"
     else:
         summary = f"deltas:empty:{term or 'all'}:{department or 'all'}"
     etag = f'W/"{hashlib.sha1(summary.encode()).hexdigest()}"'
@@ -120,6 +131,7 @@ def get_quota_snapshots(
     repo: Annotated[CourseRepository, Depends(get_course_repo_dep)],
     term: str | None = Query(default=None, description="Filter snapshots by academic term"),
     after_timestamp: str | None = Query(default=None, description="Only return snapshots captured strictly after this timestamp"),
+    after_id: int | None = Query(default=None, ge=0, description="Tiebreaker row ID for keyset pagination with after_timestamp"),
     since: str | None = Query(default=None, description="Only return snapshots captured on or after this timestamp"),
     until: str | None = Query(default=None, description="Only return snapshots captured on or before this timestamp"),
     order: str = Query(default="asc", pattern="^(asc|desc|ASC|DESC)$", description="Sort order by timestamp (asc or desc)"),
@@ -129,6 +141,7 @@ def get_quota_snapshots(
     snapshots = repo.get_quota_snapshots(
         term=term,
         after_timestamp=after_timestamp,
+        after_id=after_id,
         since=since,
         until=until,
         order=order,
@@ -137,7 +150,7 @@ def get_quota_snapshots(
     dtos = [quota_snapshot_to_dto(s) for s in snapshots]
 
     if dtos:
-        summary = f"quota:{len(dtos)}:{dtos[0].captured_at}:{dtos[-1].captured_at}"
+        summary = f"quota:{len(dtos)}:{dtos[0].id}:{dtos[0].captured_at}:{dtos[-1].id}:{dtos[-1].captured_at}"
     else:
         summary = f"quota:empty:{term or 'all'}"
     etag = f'W/"{hashlib.sha1(summary.encode()).hexdigest()}"'
@@ -202,7 +215,7 @@ async def download_export(
     target_path = _find_existing_export_path(export_dir, file_prefix, ext, term_candidates)
 
     if target_path is None:
-        async with _export_async_lock:
+        async with _get_export_lock():
             target_path = _find_existing_export_path(export_dir, file_prefix, ext, term_candidates)
             if target_path is None:
                 courses: list[Any] = []
@@ -219,10 +232,10 @@ async def download_export(
                         detail=f"No courses or exports available for term '{term}'.",
                     )
                 syl_urls = list({c.syllabus_url for c in courses if c.syllabus_url})
-                need_raw = fmt != "corpus"
+                # generate_all_exports writes courses_{term}.db alongside corpus; always fetch raw bytes to avoid poisoning cached SQLite exports.
                 syllabi_by_url = (
                     await asyncio.to_thread(
-                        repo.get_syllabi_by_urls, syl_urls, include_raw_bytes=need_raw
+                        repo.get_syllabi_by_urls, syl_urls, include_raw_bytes=True
                     )
                     if syl_urls
                     else {}

@@ -214,6 +214,7 @@ class TermScrapeResult:
 class QuotaSnapshot:
     """Point-in-time captured quota reading for a course section, persisted per scrape cycle."""
 
+    id: int | None = None
     term: str
     course_code: str
     section: str
@@ -249,11 +250,38 @@ def course_slot_to_dict(slot: CourseSlot) -> dict[str, Any]:
     }
 
 
+_DAY_SORT_ORDER: dict[str, int] = {
+    "M": 0,
+    "T": 1,
+    "W": 2,
+    "Th": 3,
+    "F": 4,
+    "St": 5,
+    "Su": 6,
+    "TBA": 7,
+}
+
+
+def _slot_sort_key(slot: dict[str, Any]) -> tuple[int, str, int, str, str, str, str]:
+    day = str(slot.get("day") or "")
+    hour = str(slot.get("hour") or "")
+    hour_num = int(hour) if hour.isdigit() else 999
+    return (
+        _DAY_SORT_ORDER.get(day, 99),
+        day,
+        hour_num,
+        hour,
+        str(slot.get("slot_title") or ""),
+        str(slot.get("room") or ""),
+        str(slot.get("instructor") or ""),
+    )
+
+
 def course_to_dict(course: Course) -> dict[str, Any]:
     """Serialize Course entity to a deterministic dictionary for diff and hashing."""
     slots = sorted(
         [course_slot_to_dict(s) for s in course.slots],
-        key=lambda s: (s["day"], s["hour"], s["room"], s["slot_title"], s["instructor"]),
+        key=_slot_sort_key,
     )
     return {
         "term": course.term,

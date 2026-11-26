@@ -66,8 +66,8 @@ def _diff_modified_course(
                 course_code=curr.course_code,
                 section=curr.section,
                 timestamp=timestamp,
-                old_value={"rooms": prev_rooms},
-                new_value={"rooms": curr_rooms},
+                old_value={"rooms": prev_rooms, "slots": prev_dict["slots"]},
+                new_value={"rooms": curr_rooms, "slots": curr_dict["slots"]},
                 details=f"Rooms changed from {prev_rooms} to {curr_rooms}.",
             )
         )

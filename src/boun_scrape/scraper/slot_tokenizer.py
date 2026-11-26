@@ -39,11 +39,50 @@ def parse_days(day_str: str | None) -> list[str]:
     return days
 
 
+_VALID_SINGLE_HOURS: frozenset[str] = frozenset(str(h) for h in range(1, 10))
+_VALID_DOUBLE_HOURS: frozenset[str] = frozenset(str(h) for h in range(10, 15))
+
+
+def _partition_hours(raw: str, num_slots: int) -> list[str] | None:
+    """Partition concatenated period digits into `num_slots` valid BUIS periods (1..14)."""
+    n = len(raw)
+    memo: dict[tuple[int, int], list[str] | None] = {}
+
+    def _solve(pos: int, remaining: int) -> list[str] | None:
+        key = (pos, remaining)
+        if key in memo:
+            return memo[key]
+        rem_chars = n - pos
+        if remaining == 0:
+            return [] if rem_chars == 0 else None
+        if rem_chars < remaining or rem_chars > remaining * 2:
+            memo[key] = None
+            return None
+
+        # Prefer single-digit (1..9) before two-digit (10..14) when ambiguous, preserving ascending-hour convention.
+        if raw[pos] in _VALID_SINGLE_HOURS:
+            tail = _solve(pos + 1, remaining - 1)
+            if tail is not None:
+                res = [raw[pos], *tail]
+                memo[key] = res
+                return res
+        if pos + 2 <= n and raw[pos : pos + 2] in _VALID_DOUBLE_HOURS:
+            tail = _solve(pos + 2, remaining - 1)
+            if tail is not None:
+                res = [raw[pos : pos + 2], *tail]
+                memo[key] = res
+                return res
+        memo[key] = None
+        return None
+
+    return _solve(0, num_slots)
+
+
 def parse_hours(hour_str: str | None, num_slots: int) -> list[str]:
     """Parse class hour periods from concatenated or space-separated strings.
 
-    Solves the 2-digit hour partition algebraically for hours 10-14 when concatenated
-    (e.g., '8910' for 3 slots -> ['8', '9', '10'], '101112' for 3 slots -> ['10', '11', '12']).
+    Partitions concatenated periods into valid BUIS slots (1..14) without assuming
+    monotonic hour ordering across multi-day rows (e.g., '1078' for 3 slots -> ['10', '7', '8']).
     """
     if num_slots <= 0:
         return []
@@ -66,24 +105,18 @@ def parse_hours(hour_str: str | None, num_slots: int) -> list[str]:
     if len(raw) == num_slots:
         return list(raw)
 
-    num_2_digit = len(raw) - num_slots
-    if num_2_digit <= 0:
-        chars = list(raw)
-        if len(chars) < num_slots:
-            chars.extend([""] * (num_slots - len(chars)))
-        return chars[:num_slots]
+    if len(raw) < num_slots:
+        return list(raw) + [""] * (num_slots - len(raw))
 
-    # Periods are always listed in ascending order and only periods 10-14 are
-    # two digits, so every two-digit period trails every single-digit one:
-    # take the leading single-digit periods first, then chunk the remainder
-    # into two-digit periods. (A purely greedy left-to-right scan for '1'
-    # misparses cases like '110' for 2 slots — period 1 followed by period 10 —
-    # as ['11', '0'] instead of ['1', '10'].)
-    num_single_digit = num_slots - num_2_digit
+    partitioned = _partition_hours(raw, num_slots)
+    if partitioned is not None:
+        return partitioned
+
+    num_2_digit = len(raw) - num_slots
+    num_single_digit = max(0, num_slots - num_2_digit)
     res: list[str] = list(raw[:num_single_digit])
     remainder = raw[num_single_digit:]
     res.extend(remainder[i : i + 2] for i in range(0, len(remainder), 2))
-
     if len(res) < num_slots:
         res.extend([""] * (num_slots - len(res)))
     return res[:num_slots]
@@ -98,7 +131,11 @@ def _split_room_parts(cleaned: str) -> list[str]:
 
 
 def parse_rooms(room_raw: str | None, num_slots: int) -> list[str]:
-    """Parse classroom codes, handling delimiters, HTML entities, replication, and padding."""
+    """Parse classroom codes, handling delimiters, HTML entities, and single-room replication.
+
+    Preserves positional blanks for delimited multi-slot cells so forward-filling happens
+    strictly within contiguous same-day/same-session blocks rather than across days.
+    """
     if num_slots <= 0:
         return []
     if not room_raw:
@@ -116,13 +153,8 @@ def parse_rooms(room_raw: str | None, num_slots: int) -> list[str]:
     if len(parts) == 1 and num_slots > 1 and parts[0]:
         return parts * num_slots
 
-    for i in range(1, len(parts)):
-        if not parts[i] and parts[i - 1]:
-            parts[i] = parts[i - 1]
-
     if len(parts) < num_slots:
-        pad_val = parts[-1] if parts else ""
-        return parts + [pad_val] * (num_slots - len(parts))
+        return parts + [""] * (num_slots - len(parts))
     return parts[:num_slots]
 
 

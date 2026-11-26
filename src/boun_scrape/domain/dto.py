@@ -137,6 +137,7 @@ class QuotaDTO(BaseModel):
 class QuotaSnapshotDTO(BaseModel):
     """Persisted point-in-time quota snapshot DTO."""
 
+    id: int | None = None
     term: str
     course_code: str
     section: str
@@ -155,6 +156,7 @@ class QuotaSnapshotDTO(BaseModel):
 class DeltaEventDTO(BaseModel):
     """Course delta event DTO."""
 
+    id: int | None = None
     change_type: ChangeType
     term: str
     department: str
@@ -470,6 +472,7 @@ def quota_to_dto(q: QuotaRecord) -> QuotaDTO:
 def quota_snapshot_to_dto(s: QuotaSnapshot) -> QuotaSnapshotDTO:
     """Convert QuotaSnapshot domain model to QuotaSnapshotDTO."""
     return QuotaSnapshotDTO(
+        id=s.id,
         term=s.term,
         course_code=s.course_code,
         section=s.section,
@@ -489,6 +492,7 @@ def quota_snapshot_to_dto(s: QuotaSnapshot) -> QuotaSnapshotDTO:
 def delta_to_dto(d: CourseDeltaEvent) -> DeltaEventDTO:
     """Convert CourseDeltaEvent domain model to DeltaEventDTO."""
     return DeltaEventDTO(
+        id=d.id,
         change_type=d.change_type,
         term=d.term,
         department=d.department,

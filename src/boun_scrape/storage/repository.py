@@ -110,13 +110,11 @@ def _merge_duplicate_courses(courses: list[Course]) -> list[Course]:
         existing.slots.extend(course.slots)
         if not course.instructor:
             continue
-        existing_set = {s.strip() for s in (existing.instructor or "").split(",") if s.strip()}
-        if course.instructor.strip() not in existing_set:
-            existing.instructor = (
-                f"{existing.instructor}, {course.instructor}"
-                if existing.instructor
-                else course.instructor
-            )
+        existing_list = [s.strip() for s in (existing.instructor or "").split(",") if s.strip()]
+        if course.instructor.strip() not in existing_list:
+            existing_list.append(course.instructor.strip())
+            existing.instructor = ", ".join(existing_list)
+            existing.instructors = list(existing_list)
     return merged
 
 
@@ -177,6 +175,7 @@ def _row_to_delta_event(row: sqlite3.Row) -> CourseDeltaEvent:
         dept = str(row["course_code"]).strip().split()[0]
 
     return CourseDeltaEvent(
+        id=row["id"] if "id" in row.keys() else None,
         change_type=ctype,
         term=row["term"],
         department=dept,
@@ -724,12 +723,13 @@ class CourseRepository:
         department: str | None = None,
         run_id: str | None = None,
         after_timestamp: str | None = None,
+        after_id: int | None = None,
         since: str | None = None,
         until: str | None = None,
         order: str = "desc",
         limit: int = 100,
     ) -> list[CourseDeltaEvent]:
-        """Fetch historical course delta events with optional filtering."""
+        """Fetch historical course delta events with optional filtering and keyset pagination."""
         conditions: list[str] = []
         params: list[Any] = []
 
@@ -742,8 +742,14 @@ class CourseRepository:
         since_norm = _normalize_timestamp(since)
         until_norm = _normalize_timestamp(until)
         if after_norm:
-            conditions.append("replace(created_at, ' ', 'T') > ?")
-            params.append(after_norm)
+            if after_id is not None:
+                conditions.append(
+                    "(replace(created_at, ' ', 'T') > ? OR (replace(created_at, ' ', 'T') = ? AND id > ?))"
+                )
+                params.extend([after_norm, after_norm, after_id])
+            else:
+                conditions.append("replace(created_at, ' ', 'T') > ?")
+                params.append(after_norm)
         elif since_norm:
             conditions.append("replace(created_at, ' ', 'T') >= ?")
             params.append(since_norm)
@@ -843,12 +849,13 @@ class CourseRepository:
         self,
         term: str | None = None,
         after_timestamp: str | None = None,
+        after_id: int | None = None,
         since: str | None = None,
         until: str | None = None,
         order: str = "asc",
         limit: int = 500,
     ) -> list[QuotaSnapshot]:
-        """Fetch quota snapshots, optionally filtered by term and/or captured strictly after a timestamp."""
+        """Fetch quota snapshots with optional term filtering and keyset pagination."""
         conditions: list[str] = []
         params: list[Any] = []
 
@@ -861,8 +868,14 @@ class CourseRepository:
         until_norm = _normalize_timestamp(until)
 
         if after_norm:
-            conditions.append("replace(captured_at, ' ', 'T') > ?")
-            params.append(after_norm)
+            if after_id is not None:
+                conditions.append(
+                    "(replace(captured_at, ' ', 'T') > ? OR (replace(captured_at, ' ', 'T') = ? AND id > ?))"
+                )
+                params.extend([after_norm, after_norm, after_id])
+            else:
+                conditions.append("replace(captured_at, ' ', 'T') > ?")
+                params.append(after_norm)
         elif since_norm:
             conditions.append("replace(captured_at, ' ', 'T') >= ?")
             params.append(since_norm)
@@ -885,6 +898,7 @@ class CourseRepository:
             rows = conn.execute(query, params).fetchall()
             return [
                 QuotaSnapshot(
+                    id=row["id"] if "id" in row.keys() else None,
                     term=row["term"],
                     course_code=row["course_code"],
                     section=row["section"],

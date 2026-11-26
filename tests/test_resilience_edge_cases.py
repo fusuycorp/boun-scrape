@@ -175,11 +175,11 @@ class TestDoubleDigitPeriodsAndIrregularDays:
         # Newline separated rooms
         assert parse_rooms("NH101\nNH102\nNH103", 3) == ["NH101", "NH102", "NH103"]
 
-        # Pipe separated with html non-breaking space forward-fills from preceding room
-        assert parse_rooms("NH101 | &nbsp; | KB433", 3) == ["NH101", "NH101", "KB433"]
+        # Pipe separated with html non-breaking space preserves blank for same-day forward-fill
+        assert parse_rooms("NH101 | &nbsp; | KB433", 3) == ["NH101", "", "KB433"]
 
-        # Padding when fewer rooms than slots forward-fills last valid room
-        assert parse_rooms("NH101 | NH102", 4) == ["NH101", "NH102", "NH102", "NH102"]
+        # Padding when fewer rooms than slots preserves trailing blanks without cross-day duplication
+        assert parse_rooms("NH101 | NH102", 4) == ["NH101", "NH102", "", ""]
 
     def test_build_slots_full_integration(self) -> None:
         slots = build_slots(
@@ -388,7 +388,7 @@ class TestAdversarialResilienceAndQuarantine:
         )
 
         with patch("boun_scrape.scheduler.runner.scrape_term_pipeline", new=AsyncMock(return_value=mock_pipeline_result)):
-            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-1")
+            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-1", crawl_catalog=False)
 
         # MATH must be moved to quarantined and failed departments
         assert "MATH" in result.quarantined_departments
@@ -445,7 +445,7 @@ class TestAdversarialResilienceAndQuarantine:
         )
 
         with patch("boun_scrape.scheduler.runner.scrape_term_pipeline", new=AsyncMock(return_value=mock_pipeline_result)):
-            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-partial")
+            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-partial", crawl_catalog=False)
 
         # CMPE must be quarantined and moved to failed departments
         assert "CMPE" in result.quarantined_departments
@@ -485,7 +485,7 @@ class TestAdversarialResilienceAndQuarantine:
         )
 
         with patch("boun_scrape.scheduler.runner.scrape_term_pipeline", new=AsyncMock(return_value=mock_pipeline_result)):
-            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-2")
+            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-2", crawl_catalog=False)
 
         # Legitimate empty department must NOT be quarantined
         assert len(result.quarantined_departments) == 0
@@ -520,7 +520,7 @@ class TestAdversarialResilienceAndQuarantine:
         )
 
         with patch("boun_scrape.scheduler.runner.scrape_term_pipeline", new=AsyncMock(return_value=mock_pipeline_result)):
-            result, deltas = await scheduler._scrape_and_compute_deltas(past_term, None, False, "test-run-3")
+            result, deltas = await scheduler._scrape_and_compute_deltas(past_term, None, False, "test-run-3", crawl_catalog=False)
 
         # Past term must never emit REMOVED delta events
         removed_deltas = [d for d in deltas if d.change_type == ChangeType.REMOVED]

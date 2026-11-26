@@ -129,8 +129,9 @@ class TestDeltaEngine:
         )
         assert any(d.change_type == ChangeType.ROOM_CHANGED for d in deltas)
         room_event = next(d for d in deltas if d.change_type == ChangeType.ROOM_CHANGED)
-        assert room_event.old_value == {"rooms": ["NH101"]}
-        assert room_event.new_value == {"rooms": ["KB405"]}
+        assert room_event.old_value is not None and room_event.old_value["rooms"] == ["NH101"]
+        assert room_event.new_value is not None and room_event.new_value["rooms"] == ["KB405"]
+        assert room_event.new_value["slots"][0]["room"] == "KB405"
 
     def test_delta_slots_changed(self) -> None:
         slot_old = [CourseSlot(day="M", hour="1", room="NH101")]
