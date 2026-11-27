@@ -201,11 +201,13 @@ def export_courses_sqlite(
         if catalog_descriptions:
             repo.save_catalog_descriptions(catalog_descriptions)
 
-        # Force WAL contents back into the main file so the exported artifact
-        # is fully self-contained (no dangling -wal/-shm sidecar files).
+        # Force WAL contents back into the main file and switch journal mode to
+        # DELETE so read-only opens (mode=ro) in read-only directories succeed
+        # without requiring -wal/-shm sidecar creation.
         checkpoint_conn = sqlite3.connect(str(tmp_path))
         try:
             checkpoint_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            checkpoint_conn.execute("PRAGMA journal_mode = DELETE;")
         finally:
             checkpoint_conn.close()
 

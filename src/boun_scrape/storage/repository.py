@@ -762,7 +762,7 @@ class CourseRepository:
         query = f"""
             SELECT * FROM course_deltas
             {where_clause}
-            ORDER BY created_at {order_dir}, id {order_dir}
+            ORDER BY replace(created_at, ' ', 'T') {order_dir}, id {order_dir}
             LIMIT ?
         """
         params.append(limit)
@@ -889,7 +889,7 @@ class CourseRepository:
         query = f"""
             SELECT * FROM quota_snapshots
             {where_clause}
-            ORDER BY captured_at {order_dir}, id {order_dir}
+            ORDER BY replace(captured_at, ' ', 'T') {order_dir}, id {order_dir}
             LIMIT ?
         """
         params.append(limit)
@@ -1093,7 +1093,10 @@ class CourseRepository:
                     WHEN length(excluded.raw_content) > 0 THEN excluded.raw_content
                     ELSE course_syllabi.raw_content
                 END,
-                extracted_text = excluded.extracted_text,
+                extracted_text = CASE
+                    WHEN length(excluded.extracted_text) > 0 THEN excluded.extracted_text
+                    ELSE course_syllabi.extracted_text
+                END,
                 fetched_at = excluded.fetched_at
             """,
             [
@@ -1119,6 +1122,36 @@ class CourseRepository:
             return 0
         with self.db.transaction() as conn:
             return self._conn_save_syllabi(conn, syllabi)
+
+    def _conn_touch_syllabi_fetched_at(
+        self,
+        conn: sqlite3.Connection,
+        urls: list[str],
+        fetched_at: str | None = None,
+    ) -> int:
+        if not urls:
+            return 0
+        ts = fetched_at or datetime.now(timezone.utc).isoformat()
+        unique_urls = list(dict.fromkeys(u for u in urls if u))
+        updated = 0
+        for i in range(0, len(unique_urls), 900):
+            chunk = unique_urls[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE course_syllabi SET fetched_at = ? WHERE syllabus_url IN ({ph})",
+                [ts, *chunk],
+            )
+            updated += cur.rowcount
+        return updated
+
+    def touch_syllabi_fetched_at(
+        self, urls: list[str], fetched_at: str | None = None
+    ) -> int:
+        """Advance fetched_at on revalidated (304/unchanged) syllabi without touching payload columns."""
+        if not urls:
+            return 0
+        with self.db.transaction() as conn:
+            return self._conn_touch_syllabi_fetched_at(conn, urls, fetched_at)
 
     def get_known_departments(self) -> list[Department]:
         """Return deduplicated historically seen departments across all terms for discovery fallback."""
@@ -1243,6 +1276,41 @@ class CourseRepository:
         with self.db.transaction() as conn:
             return self._conn_save_catalog_descriptions(conn, items)
 
+    def _conn_touch_catalog_checked_at(
+        self,
+        conn: sqlite3.Connection,
+        course_codes: list[str] | None = None,
+        checked_at: str | None = None,
+    ) -> int:
+        ts = checked_at or datetime.now(timezone.utc).isoformat()
+        if course_codes is None:
+            return conn.execute(
+                "UPDATE course_catalog_descriptions SET updated_at = ?",
+                (ts,),
+            ).rowcount
+        unique_codes = list(dict.fromkeys(c for c in course_codes if c))
+        if not unique_codes:
+            return 0
+        updated = 0
+        for i in range(0, len(unique_codes), 900):
+            chunk = unique_codes[i : i + 900]
+            ph = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                f"UPDATE course_catalog_descriptions SET updated_at = ? WHERE course_code IN ({ph})",
+                [ts, *chunk],
+            )
+            updated += cur.rowcount
+        return updated
+
+    def touch_catalog_checked_at(
+        self,
+        course_codes: list[str] | None = None,
+        checked_at: str | None = None,
+    ) -> int:
+        """Advance updated_at verification timestamp on unchanged catalog rows without content mutation."""
+        with self.db.transaction() as conn:
+            return self._conn_touch_catalog_checked_at(conn, course_codes, checked_at)
+
     def persist_scrape_cycle(
         self,
         *,
@@ -1256,6 +1324,8 @@ class CourseRepository:
         deltas: list[CourseDeltaEvent],
         run_id: str,
         is_active: bool | None = None,
+        touched_syllabus_urls: list[str] | None = None,
+        touched_catalog_codes: list[str] | None = None,
     ) -> int:
         """Persist all artifacts of a single scrape cycle atomically in one transaction."""
         resolved_active = self.is_active_term(term) if is_active is None else is_active
@@ -1278,7 +1348,11 @@ class CourseRepository:
                 is_active=resolved_active,
             )
             self._conn_save_syllabi(conn, syllabi)
+            if touched_syllabus_urls:
+                self._conn_touch_syllabi_fetched_at(conn, touched_syllabus_urls)
             self._conn_save_catalog_descriptions(conn, catalog_descriptions)
+            if touched_catalog_codes:
+                self._conn_touch_catalog_checked_at(conn, touched_catalog_codes)
             self._conn_save_deltas(conn, deltas, run_id=run_id)
             return persisted
 

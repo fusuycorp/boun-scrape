@@ -169,8 +169,10 @@ class WebhookDispatcher:
 
         last_error: str | None = None
         last_status_code: int | None = None
+        attempts_made = 0
 
         for attempt in range(1, self.max_retries + 1):
+            attempts_made = attempt
             try:
                 response = await self._client.post(
                     url,
@@ -216,7 +218,7 @@ class WebhookDispatcher:
             url=url,
             success=False,
             status_code=last_status_code,
-            attempts=self.max_retries,
+            attempts=attempts_made,
             error_message=last_error,
         )
 
@@ -261,11 +263,12 @@ class WebhookDispatcher:
             for url in self.urls
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        # _send_to_single_url now catches all inside, but guard anyway
         out: list[WebhookDeliveryResult] = []
-        for r in results:
+        for url, r in zip(self.urls, results):
+            if isinstance(r, asyncio.CancelledError):
+                raise r
             if isinstance(r, BaseException):
-                out.append(WebhookDeliveryResult(url="unknown", success=False, error_message=str(r), attempts=self.max_retries))
+                out.append(WebhookDeliveryResult(url=url, success=False, error_message=str(r), attempts=self.max_retries))
             else:
                 out.append(r)
         return out

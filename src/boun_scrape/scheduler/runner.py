@@ -338,6 +338,7 @@ class ScrapeScheduler:
                 if respect_freshness_ttl
                 else 0
             )
+            verified_syllabus_urls: list[str] = []
             _, updated_syllabi = await enrich_courses_with_descriptions_and_syllabi(
                 self.client,
                 result.courses,
@@ -345,17 +346,21 @@ class ScrapeScheduler:
                 previous_courses_by_key=prev_by_key,
                 concurrency=self.settings.max_concurrency,
                 desc_refresh_hours=desc_ttl,
+                verified_urls_out=verified_syllabus_urls,
             )
             result.updated_syllabi = updated_syllabi
+            result.verified_syllabus_urls = verified_syllabus_urls
 
         should_crawl_catalog = await self._should_crawl_catalog(crawl_catalog, respect_freshness_ttl)
         existing_catalog = await asyncio.to_thread(self.repository.get_catalog_descriptions)
         if should_crawl_catalog:
+            verified_catalog_codes: list[str] = []
             catalog_map = await crawl_university_catalog(
                 existing_catalog_by_code=existing_catalog,
                 http_client=self.catalog_client,
                 concurrency=self.settings.catalog_concurrency,
                 timeout=self.settings.request_timeout,
+                verified_codes_out=verified_catalog_codes,
             )
             result.catalog_descriptions = [
                 desc
@@ -366,6 +371,10 @@ class ScrapeScheduler:
                 or existing_catalog[code].en_url != desc.en_url
                 or existing_catalog[code].tr_url != desc.tr_url
             ]
+            if not result.catalog_descriptions and verified_catalog_codes:
+                result.verified_catalog_codes = [
+                    code for code in verified_catalog_codes if code in existing_catalog
+                ]
         else:
             catalog_map = existing_catalog
 
@@ -438,6 +447,8 @@ class ScrapeScheduler:
             catalog_descriptions=result.catalog_descriptions,
             deltas=deltas,
             run_id=run_id,
+            touched_syllabus_urls=result.verified_syllabus_urls,
+            touched_catalog_codes=result.verified_catalog_codes,
         )
 
     async def _capture_live_quotas_safe(
@@ -543,13 +554,50 @@ class ScrapeScheduler:
             logger.info("Scrape %s: skipping export rebuild (0 deltas and term artifacts exist)", run_id)
 
         if dispatch_webhooks and self.webhook_dispatcher is not None:
-            try:
-                if deltas:
-                    await self.webhook_dispatcher.dispatch_deltas(deltas, term=target_term)
-                await self.webhook_dispatcher.dispatch_run_summary(summary)
-                logger.info("Scrape %s: webhooks dispatched", run_id)
-            except Exception:
-                logger.exception("Scrape %s: webhook dispatch failed (continuing, run not affected)", run_id)
+            await self._dispatch_webhooks_safe(deltas, target_term, summary, run_id)
+
+    async def _dispatch_webhooks_safe(
+        self,
+        deltas: list[CourseDeltaEvent],
+        target_term: str,
+        summary: ScrapeRunSummary,
+        run_id: str,
+    ) -> None:
+        """Dispatch delta and summary webhooks and log actual delivery outcomes."""
+        assert self.webhook_dispatcher is not None
+        try:
+            outcomes: list[Any] = []
+            if deltas:
+                delta_res = await self.webhook_dispatcher.dispatch_deltas(deltas, term=target_term)
+                if isinstance(delta_res, list):
+                    outcomes.extend(delta_res)
+            summary_res = await self.webhook_dispatcher.dispatch_run_summary(summary)
+            if isinstance(summary_res, list):
+                outcomes.extend(summary_res)
+
+            failed = [r for r in outcomes if not getattr(r, "success", True)]
+            if failed:
+                detail = ", ".join(
+                    f"{getattr(r, 'url', 'unknown')} ({getattr(r, 'error_message', None) or getattr(r, 'status_code', 'error')})"
+                    for r in failed
+                )
+                log_fn = logger.error if len(failed) == len(outcomes) else logger.warning
+                log_fn(
+                    "Scrape %s: %d/%d webhook deliveries failed: %s",
+                    run_id,
+                    len(failed),
+                    len(outcomes),
+                    detail,
+                )
+            else:
+                logger.info(
+                    "Scrape %s: webhooks dispatched (%d/%d succeeded)",
+                    run_id,
+                    len(outcomes),
+                    len(outcomes),
+                )
+        except Exception:
+            logger.exception("Scrape %s: webhook dispatch failed (continuing, run not affected)", run_id)
 
     async def execute_scrape_cycle(
         self,

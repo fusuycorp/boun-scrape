@@ -207,7 +207,9 @@ class TermScrapeResult:
     failed_departments: list[str] = field(default_factory=list)
     quarantined_departments: list[str] = field(default_factory=list)
     updated_syllabi: list[CourseSyllabus] = field(default_factory=list)
+    verified_syllabus_urls: list[str] = field(default_factory=list)
     catalog_descriptions: list[CatalogDescription] = field(default_factory=list)
+    verified_catalog_codes: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True, kw_only=True)

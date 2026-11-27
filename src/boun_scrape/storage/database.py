@@ -258,24 +258,43 @@ class DatabaseManager:
                 "UPDATE course_deltas SET department = substr(course_code, 1, instr(course_code, ' ') - 1) "
                 "WHERE (department IS NULL OR department = '') AND course_code LIKE '% %'"
             )
-            slot_forward_fill_sql = """
+            eff_prev_title_expr = """
+                COALESCE(
+                    NULLIF(trim(prev.slot_title), ''),
+                    (
+                        SELECT anc.slot_title
+                        FROM course_slots AS anc
+                        WHERE anc.course_id = prev.course_id
+                          AND anc.day = prev.day
+                          AND anc.room = prev.room
+                          AND cast(anc.hour AS INTEGER) < cast(prev.hour AS INTEGER)
+                          AND anc.slot_title IS NOT NULL
+                          AND trim(anc.slot_title) != ''
+                        ORDER BY cast(anc.hour AS INTEGER) DESC, anc.id DESC
+                        LIMIT 1
+                    )
+                )
+            """
+            slot_match_cond = f"""
+                prev.course_id = course_slots.course_id
+                AND prev.day = course_slots.day
+                AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
+                AND prev.room IS NOT NULL
+                AND prev.room != ''
+                AND upper(prev.room) NOT IN ('N/A', 'TBA')
+                AND (
+                    course_slots.slot_title IS NULL
+                    OR trim(course_slots.slot_title) = ''
+                    OR ({eff_prev_title_expr}) IS NULL
+                    OR lower(trim(course_slots.slot_title)) = lower(trim({eff_prev_title_expr}))
+                )
+            """
+            slot_forward_fill_sql = f"""
                 UPDATE course_slots
                 SET room = (
                     SELECT prev.room
                     FROM course_slots AS prev
-                    WHERE prev.course_id = course_slots.course_id
-                      AND prev.day = course_slots.day
-                      AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
-                      AND prev.room IS NOT NULL
-                      AND prev.room != ''
-                      AND upper(prev.room) NOT IN ('N/A', 'TBA')
-                      AND (
-                          course_slots.slot_title IS NULL
-                          OR prev.slot_title IS NULL
-                          OR course_slots.slot_title = ''
-                          OR prev.slot_title = ''
-                          OR lower(course_slots.slot_title) = lower(prev.slot_title)
-                      )
+                    WHERE {slot_match_cond}
                     ORDER BY prev.id DESC
                     LIMIT 1
                 )
@@ -284,19 +303,7 @@ class DatabaseManager:
                   AND EXISTS (
                       SELECT 1
                       FROM course_slots AS prev
-                      WHERE prev.course_id = course_slots.course_id
-                        AND prev.day = course_slots.day
-                        AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
-                        AND prev.room IS NOT NULL
-                        AND prev.room != ''
-                        AND upper(prev.room) NOT IN ('N/A', 'TBA')
-                        AND (
-                            course_slots.slot_title IS NULL
-                            OR prev.slot_title IS NULL
-                            OR course_slots.slot_title = ''
-                            OR prev.slot_title = ''
-                            OR lower(course_slots.slot_title) = lower(prev.slot_title)
-                        )
+                      WHERE {slot_match_cond}
                   )
             """
             for _ in range(14):

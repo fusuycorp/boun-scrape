@@ -382,6 +382,7 @@ async def _fetch_syllabus_batch(
     sem: asyncio.Semaphore,
     resolve_dns: bool,
     max_syllabus_bytes: int,
+    verified_urls_out: list[str] | None = None,
 ) -> tuple[dict[str, CourseSyllabus], set[str], set[str]]:
     """Fetch all unique syllabus URLs concurrently while honoring failure isolation."""
     fetched_syllabi: dict[str, CourseSyllabus] = {}
@@ -414,6 +415,10 @@ async def _fetch_syllabus_batch(
                 failed_syl_urls.add(syl_url)
 
     await asyncio.gather(*[_fetch_one(u) for u in unique_syllabus_urls])
+    if verified_urls_out is not None:
+        verified_urls_out.extend(
+            u for u in fetched_syllabi if u not in dirty_urls and u not in failed_syl_urls
+        )
     return fetched_syllabi, dirty_urls, failed_syl_urls
 
 
@@ -515,6 +520,7 @@ async def enrich_courses_with_descriptions_and_syllabi(
     external_client: httpx.AsyncClient | None = None,
     max_syllabus_bytes: int = MAX_SYLLABUS_BYTES,
     desc_refresh_hours: int = 0,
+    verified_urls_out: list[str] | None = None,
 ) -> tuple[list[Course], list[CourseSyllabus]]:
     """Follow Desc. links and syllabus downloads for courses, returning updated syllabi.
 
@@ -567,6 +573,7 @@ async def enrich_courses_with_descriptions_and_syllabi(
             sem=sem,
             resolve_dns=owns_ext,
             max_syllabus_bytes=max_syllabus_bytes,
+            verified_urls_out=verified_urls_out,
         )
     finally:
         if owns_ext:
@@ -625,12 +632,47 @@ def _merge_catalog_htmls(
     return merged
 
 
+def _build_catalog_descriptions(
+    existing: dict[str, CatalogDescription],
+    merged: dict[str, dict[str, str]],
+    verified_codes_out: list[str] | None = None,
+) -> dict[str, CatalogDescription]:
+    """Merge newly parsed catalog entries onto prior descriptions and record verified codes."""
+    if verified_codes_out is not None and merged:
+        verified_codes_out.extend(merged.keys())
+
+    now_iso = datetime.now(UTC).isoformat()
+    result: dict[str, CatalogDescription] = dict(existing)
+    for norm_code, bucket in merged.items():
+        prior = existing.get(norm_code)
+        en_text = bucket["en_text"] or (prior.en_text if prior else "")
+        tr_text = bucket["tr_text"] or (prior.tr_text if prior else "")
+        en_url = bucket["en_url"] or (prior.en_url if prior else "")
+        tr_url = bucket["tr_url"] or (prior.tr_url if prior else "")
+        canonical = en_text or tr_text
+        content_hash = _compute_catalog_hash(en_text, tr_text)
+        result[norm_code] = CatalogDescription(
+            course_code=norm_code,
+            display_code=bucket["display_code"] or (prior.display_code if prior else norm_code),
+            title=bucket["title"] or (prior.title if prior else ""),
+            en_url=en_url,
+            tr_url=tr_url,
+            en_text=en_text,
+            tr_text=tr_text,
+            canonical_text=canonical,
+            content_hash=content_hash,
+            updated_at=prior.updated_at if (prior and prior.content_hash == content_hash) else now_iso,
+        )
+    return result
+
+
 async def crawl_university_catalog(
     *,
     existing_catalog_by_code: dict[str, CatalogDescription] | None = None,
     http_client: httpx.AsyncClient | None = None,
     concurrency: int = 5,
     timeout: float = 15.0,
+    verified_codes_out: list[str] | None = None,
 ) -> dict[str, CatalogDescription]:
     """Crawl EN and TR undergraduate & graduate Boğaziçi catalog pages and merge by course_code."""
     existing = dict(existing_catalog_by_code or {})
@@ -670,30 +712,7 @@ async def crawl_university_catalog(
         if owns_client:
             await client.aclose()
 
-    now_iso = datetime.now(UTC).isoformat()
-    result: dict[str, CatalogDescription] = dict(existing)
-    for norm_code, bucket in merged.items():
-        prior = existing.get(norm_code)
-        en_text = bucket["en_text"] or (prior.en_text if prior else "")
-        tr_text = bucket["tr_text"] or (prior.tr_text if prior else "")
-        en_url = bucket["en_url"] or (prior.en_url if prior else "")
-        tr_url = bucket["tr_url"] or (prior.tr_url if prior else "")
-        canonical = en_text or tr_text
-        content_hash = _compute_catalog_hash(en_text, tr_text)
-        result[norm_code] = CatalogDescription(
-            course_code=norm_code,
-            display_code=bucket["display_code"] or (prior.display_code if prior else norm_code),
-            title=bucket["title"] or (prior.title if prior else ""),
-            en_url=en_url,
-            tr_url=tr_url,
-            en_text=en_text,
-            tr_text=tr_text,
-            canonical_text=canonical,
-            content_hash=content_hash,
-            updated_at=prior.updated_at if (prior and prior.content_hash == content_hash) else now_iso,
-        )
-
-    return result
+    return _build_catalog_descriptions(existing, merged, verified_codes_out)
 
 
 def attach_catalog_hashes(

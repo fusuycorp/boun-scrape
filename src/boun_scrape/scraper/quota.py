@@ -9,10 +9,20 @@ from typing import Self
 
 from boun_scrape.config import Settings, get_settings
 from boun_scrape.domain.models import QuotaRecord
-from boun_scrape.scraper.client import BounScraperClient
+from boun_scrape.scraper.client import (
+    BounScraperClient,
+    RecaptchaBlockedError,
+    SessionExpiredError,
+)
 from boun_scrape.scraper.parser import parse_quota_from_html
 
 logger = logging.getLogger(__name__)
+
+
+def _consume_future_exception(fut: asyncio.Future[list[QuotaRecord]]) -> None:
+    """Mark shared singleflight Future exceptions retrieved when no waiters remain."""
+    if not fut.cancelled():
+        fut.exception()
 
 
 def format_course_key(abbr: str, code: str, section: str) -> str:
@@ -93,18 +103,19 @@ class QuotaService:
     async def _acquire_inflight_leader(
         self, cache_key: str, bypass_cache: bool, now: float
     ) -> tuple[bool, asyncio.Future[list[QuotaRecord]] | None, list[QuotaRecord] | None]:
+        if bypass_cache:
+            return True, None, None
         loop = asyncio.get_running_loop()
         async with self._lock:
-            if not bypass_cache:
-                cached = self._read_fresh_cache_unlocked(cache_key, now)
-                if cached is not None:
-                    return False, None, cached
-                if cache_key in self._inflight:
-                    return False, self._inflight[cache_key], None
-                fut = loop.create_future()
-                self._inflight[cache_key] = fut
-                return True, fut, None
-            return True, loop.create_future(), None
+            cached = self._read_fresh_cache_unlocked(cache_key, now)
+            if cached is not None:
+                return False, None, cached
+            if cache_key in self._inflight:
+                return False, self._inflight[cache_key], None
+            fut: asyncio.Future[list[QuotaRecord]] = loop.create_future()
+            fut.add_done_callback(_consume_future_exception)
+            self._inflight[cache_key] = fut
+            return True, fut, None
 
     def _store_cache_entry_unlocked(self, cache_key: str, records: list[QuotaRecord]) -> None:
         if (
@@ -116,6 +127,28 @@ class QuotaService:
             del self._cache[oldest]
         self._cache.pop(cache_key, None)
         self._cache[cache_key] = _QuotaCacheEntry(timestamp=time.monotonic(), records=records)
+
+    async def _resolve_inflight_failure(
+        self, fut: asyncio.Future[list[QuotaRecord]] | None, exc: BaseException
+    ) -> None:
+        if fut is None:
+            return
+        async with self._lock:
+            if fut.done():
+                return
+            if isinstance(exc, asyncio.CancelledError):
+                fut.cancel()
+            else:
+                fut.set_exception(exc)
+
+    async def _release_inflight(
+        self, cache_key: str, fut: asyncio.Future[list[QuotaRecord]] | None
+    ) -> None:
+        if fut is None:
+            return
+        async with self._lock:
+            if self._inflight.get(cache_key) is fut:
+                del self._inflight[cache_key]
 
     async def fetch_quota(
         self,
@@ -133,9 +166,8 @@ class QuotaService:
         if cached is not None:
             return cached
         if not is_leader and fut is not None:
-            return list(await fut)
+            return list(await asyncio.shield(fut))
 
-        assert fut is not None
         try:
             clean_abbr = abbr.strip().upper()
             query_code = re.sub(r"^[A-Z]+\s*", "", code.strip().upper()).strip()
@@ -150,18 +182,14 @@ class QuotaService:
 
             async with self._lock:
                 self._store_cache_entry_unlocked(cache_key, records)
-                if not fut.done():
+                if fut is not None and not fut.done():
                     fut.set_result(records)
-            return records
+            return list(records)
         except BaseException as exc:
-            async with self._lock:
-                if not fut.done():
-                    fut.set_exception(exc)
+            await self._resolve_inflight_failure(fut, exc)
             raise
         finally:
-            async with self._lock:
-                if not bypass_cache and self._inflight.get(cache_key) is fut:
-                    del self._inflight[cache_key]
+            await self._release_inflight(cache_key, fut)
 
     async def fetch_batch_quotas(
         self,
@@ -211,6 +239,8 @@ class QuotaService:
 
         output: dict[str, list[QuotaRecord]] = {}
         for (key, _), result in zip(unique_items, results):
+            if isinstance(result, (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError)):
+                raise result
             if isinstance(result, BaseException):
                 logger.warning("Batch quota lookup failed for %s: %s", key, result)
                 output[key] = []

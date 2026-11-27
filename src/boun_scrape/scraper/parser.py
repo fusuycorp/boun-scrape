@@ -222,6 +222,8 @@ def _extract_delimited_cell(tds: list[Tag], col_idx: int | None, br_replacement:
         return ""
     parts: list[str] = []
     for node in tds[col_idx].descendants:
+        if isinstance(node, Comment):
+            continue
         if isinstance(node, Tag):
             if node.name == "br":
                 parts.append(br_replacement)
@@ -285,7 +287,7 @@ def parse_schedules_from_html(
     col_map = _build_column_index_map(soup)
 
     for tr in soup.find_all("tr", class_=["schtd", "schtd2"]):
-        tds = tr.find_all("td")
+        tds = tr.find_all("td", recursive=False)
         if len(tds) < 10:
             continue
 
@@ -355,11 +357,11 @@ def parse_schedules_from_html(
 
 def _is_same_session_block(title_a: str | None, title_b: str | None) -> bool:
     """Check if two session titles belong to the same session block (e.g. lecture or lab)."""
-    t_a = (title_a or "").strip()
-    t_b = (title_b or "").strip()
+    t_a = _tr_ascii_fold(title_a or "").strip()
+    t_b = _tr_ascii_fold(title_b or "").strip()
     if not t_a or not t_b:
         return True
-    return t_a.lower() == t_b.lower()
+    return t_a == t_b
 
 
 def _forward_fill_day_slots(day_slots: list[CourseSlot]) -> None:
@@ -381,7 +383,7 @@ def _forward_fill_day_slots(day_slots: list[CourseSlot]) -> None:
         curr_room = (slot.room or "").strip()
         if curr_room.upper() == "N/A":
             curr_room = ""
-        curr_title = slot.slot_title
+        curr_title = (slot.slot_title or "").strip() or None
 
         should_fill = (
             not curr_room
@@ -392,13 +394,16 @@ def _forward_fill_day_slots(day_slots: list[CourseSlot]) -> None:
         )
         if should_fill:
             slot.room = prev_room
+            if curr_title is not None:
+                prev_title = curr_title
         elif curr_room and curr_room.upper() not in ("N/A", "TBA"):
             prev_room = curr_room
+            prev_title = curr_title
         else:
             prev_room = ""
+            prev_title = curr_title
 
         prev_hour = hr
-        prev_title = curr_title
 
 
 def forward_fill_course_slots(slots: list[CourseSlot]) -> list[CourseSlot]:
@@ -435,7 +440,7 @@ def parse_quota_from_html(html: str) -> list[QuotaRecord]:
 
     quota_records: list[QuotaRecord] = []
     for tr in rows:
-        tds = tr.find_all("td")
+        tds = tr.find_all("td", recursive=False)
         if len(tds) < 4:
             continue
 
@@ -663,8 +668,9 @@ def parse_catalog_descriptions(html: str) -> list[tuple[str, str, str, str]]:
         header_text = _find_accordion_header_text(acc)
         if not any(kw in header_text for kw in _CATALOG_HEADER_KEYWORDS):
             continue
-        for block in _extract_accordion_blocks(acc):
-            _collect_block_entries(block, entries_by_code)
+        blocks = _extract_accordion_blocks(acc)
+        if blocks:
+            _collect_block_entries("\n".join(blocks), entries_by_code)
 
     return [
         (norm_code, display_code, title, full_text)

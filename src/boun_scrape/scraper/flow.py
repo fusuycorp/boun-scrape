@@ -7,7 +7,12 @@ from collections.abc import Callable
 from typing import Any
 
 from boun_scrape.domain.models import Course, Department, TermScrapeResult
-from boun_scrape.scraper.client import BounHttpError, BounScraperClient
+from boun_scrape.scraper.client import (
+    BounHttpError,
+    BounScraperClient,
+    RecaptchaBlockedError,
+    SessionExpiredError,
+)
 from boun_scrape.scraper.parser import (
     extract_viewstate_and_semesters,
     parse_departments_from_html,
@@ -375,7 +380,7 @@ class _TermScrapeExecutor:
                 courses = await fetch_department_schedule(self.client, self.term, dept)
                 async with self.failure_lock:
                     self.consecutive_failures = 0
-            except BaseException:
+            except Exception:
                 await self.handle_failure_with_canary()
                 raise
 
@@ -411,18 +416,28 @@ async def _run_secondary_retry_sweep(
         return_exceptions=True,
     )
     recovered_depts: set[str] = set()
+    remaining_failures: list[tuple[Department, BaseException]] = []
     for dept, res in zip(retry_candidates, retry_results):
         if not isinstance(res, BaseException):
             all_courses.extend(res)
             succeeded_departments.append(dept.code)
             recovered_depts.add(dept.code)
             logger.info("Department %s recovered on secondary retry sweep", dept.code)
+        else:
+            remaining_failures.append((dept, res))
     if not recovered_depts:
-        return failures, failed_departments
+        return remaining_failures, failed_departments
     return (
-        [f for f in failures if f[0].code not in recovered_depts],
+        remaining_failures,
         [code for code in failed_departments if code not in recovered_depts],
     )
+
+
+def _raise_fatal_failure(failures: list[tuple[Department, BaseException]]) -> None:
+    """Propagate cancellation or session/captcha auth errors instead of swallowing them."""
+    for _, exc in failures:
+        if isinstance(exc, (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError)):
+            raise exc
 
 
 async def scrape_term_pipeline(
@@ -466,11 +481,15 @@ async def scrape_term_pipeline(
     all_courses, failures, succeeded_departments, failed_departments = _partition_dept_results(
         departments, list(results)
     )
+    _raise_fatal_failure(failures)
 
     if failures and not executor.circuit_breaker_tripped:
         failures, failed_departments = await _run_secondary_retry_sweep(
             executor, term, failures, all_courses, succeeded_departments, failed_departments
         )
+        if executor.circuit_breaker_tripped:
+            raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
+        _raise_fatal_failure(failures)
 
     if failures:
         logger.warning(

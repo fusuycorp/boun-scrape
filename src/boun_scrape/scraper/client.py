@@ -408,8 +408,10 @@ class BounScraperClient:
 
     async def _wait_for_rate_limit(self) -> None:
         """Pause if another concurrent worker observed a 429/503 Retry-After cooldown."""
-        remaining = self._rate_limit_until - time.monotonic()
-        if remaining > 0.0:
+        while True:
+            remaining = self._rate_limit_until - time.monotonic()
+            if remaining <= 0.0:
+                return
             await asyncio.sleep(remaining)
 
     def _record_rate_limit(self, err: Exception) -> None:
