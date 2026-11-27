@@ -137,13 +137,11 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS idx_courses_term_dept ON courses(term, department);
-CREATE INDEX IF NOT EXISTS idx_courses_term_code_sec ON courses(term, course_code, section);
 CREATE INDEX IF NOT EXISTS idx_courses_pagination ON courses(term, course_code, section, id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_unique ON courses(term, department, course_code, section);
 CREATE INDEX IF NOT EXISTS idx_course_slots_course_id ON course_slots(course_id);
 CREATE INDEX IF NOT EXISTS idx_course_slots_day_hour ON course_slots(day, hour);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_run_id ON course_deltas(run_id);
-CREATE INDEX IF NOT EXISTS idx_course_deltas_term ON course_deltas(term);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at ON course_deltas(created_at);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created ON course_deltas(term, created_at);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_iso ON course_deltas(replace(created_at, ' ', 'T'), id);
@@ -174,6 +172,10 @@ class DatabaseManager:
             conn.execute("PRAGMA busy_timeout = 5000;")
             if self.db_path != ":memory:":
                 conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.execute("PRAGMA cache_size = -16384;")
+                conn.execute("PRAGMA temp_store = MEMORY;")
+                conn.execute("PRAGMA mmap_size = 134217728;")
+                conn.execute("PRAGMA wal_autocheckpoint = 1000;")
 
             return conn
         except sqlite3.OperationalError as e:
@@ -225,6 +227,7 @@ class DatabaseManager:
                 conn.execute("PRAGMA journal_mode = WAL;")
             conn.executescript(SCHEMA_SQL)
             self._migrate_schema(conn)
+            conn.execute("PRAGMA optimize;")
 
     def _add_missing_columns(
         self,
@@ -384,6 +387,8 @@ class DatabaseManager:
         )
 
         for index_sql in (
+            "DROP INDEX IF EXISTS idx_courses_term_code_sec",
+            "DROP INDEX IF EXISTS idx_course_deltas_term",
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_courses_unique ON courses (term, department, course_code, section)",
             "CREATE INDEX IF NOT EXISTS idx_courses_pagination ON courses (term, course_code, section, id)",
             "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at ON course_deltas(created_at)",
