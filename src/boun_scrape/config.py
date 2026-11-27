@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     quota_retention_days: int = Field(default=30, validation_alias=AliasChoices("BOUN_QUOTA_RETENTION_DAYS", "QUOTA_RETENTION_DAYS", "quota_retention_days"))
     scrape_catalog: bool = Field(default=True, validation_alias=AliasChoices("BOUN_SCRAPE_CATALOG", "SCRAPE_CATALOG", "scrape_catalog"))
     catalog_concurrency: int = Field(default=5, validation_alias=AliasChoices("BOUN_CATALOG_CONCURRENCY", "CATALOG_CONCURRENCY", "catalog_concurrency"))
+    catalog_refresh_hours: int = Field(default=168, validation_alias=AliasChoices("BOUN_CATALOG_REFRESH_HOURS", "CATALOG_REFRESH_HOURS", "catalog_refresh_hours"))
+    desc_refresh_hours: int = Field(default=24, validation_alias=AliasChoices("BOUN_DESC_REFRESH_HOURS", "DESC_REFRESH_HOURS", "desc_refresh_hours"))
 
     @model_validator(mode="after")
     def _resolve_secrets(self) -> "Settings":

@@ -1120,14 +1120,40 @@ class CourseRepository:
         with self.db.transaction() as conn:
             return self._conn_save_syllabi(conn, syllabi)
 
+    def get_known_departments(self) -> list[Department]:
+        """Return deduplicated historically seen departments across all terms for discovery fallback."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT code, MAX(name) AS name, MAX(url_bolum) AS url_bolum
+                FROM departments
+                WHERE code IS NOT NULL AND code != ''
+                GROUP BY code
+                ORDER BY code ASC
+                """
+            ).fetchall()
+        return [
+            Department(
+                code=r["code"],
+                name=r["name"] or r["code"],
+                bolum=r["url_bolum"],
+            )
+            for r in rows
+        ]
+
     def get_syllabi_by_urls(
-        self, urls: list[str] | None = None, *, include_raw_bytes: bool = False
+        self,
+        urls: list[str] | None = None,
+        *,
+        include_raw_bytes: bool = False,
+        include_text: bool = True,
     ) -> dict[str, CourseSyllabus]:
         """Load cached syllabi keyed by syllabus_url."""
         cols = (
             "syllabus_url, content_type, byte_size, sha256, etag, last_modified, "
             f"{'raw_content' if include_raw_bytes else 'NULL AS raw_content'}, "
-            "extracted_text, fetched_at"
+            f"{'extracted_text' if include_text else 'NULL AS extracted_text'}, "
+            "fetched_at"
         )
         with self.db.connection() as conn:
             if urls is None:
@@ -1255,6 +1281,14 @@ class CourseRepository:
             self._conn_save_catalog_descriptions(conn, catalog_descriptions)
             self._conn_save_deltas(conn, deltas, run_id=run_id)
             return persisted
+
+    def get_catalog_last_updated_at(self) -> str | None:
+        """Return the latest updated_at timestamp across university catalog descriptions."""
+        with self.db.connection() as conn:
+            row = conn.execute(
+                "SELECT MAX(updated_at) AS latest FROM course_catalog_descriptions"
+            ).fetchone()
+        return row["latest"] if row and row["latest"] else None
 
     def get_catalog_descriptions(self) -> dict[str, CatalogDescription]:
         """Fetch all stored university catalog descriptions keyed by normalized course_code."""

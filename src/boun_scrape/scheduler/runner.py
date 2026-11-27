@@ -25,14 +25,20 @@ from boun_scrape.domain.models import (
 )
 from boun_scrape.feeds.webhooks import WebhookDispatcher
 from boun_scrape.pipeline.delta import compute_deltas
-from boun_scrape.pipeline.exporter import generate_all_exports, prune_old_exports
+from boun_scrape.pipeline.exporter import _sanitize_term, generate_all_exports, prune_old_exports
 from boun_scrape.scraper.client import BounScraperClient
 from boun_scrape.scraper.enrichment import (
+    _is_iso_fresh,
     attach_catalog_hashes,
     crawl_university_catalog,
     enrich_courses_with_descriptions_and_syllabi,
 )
-from boun_scrape.scraper.flow import TermScrapeResult, discover_terms, scrape_term_pipeline
+from boun_scrape.scraper.flow import (
+    TermScrapeResult,
+    discover_terms,
+    fetch_semester_page,
+    scrape_term_pipeline,
+)
 from boun_scrape.scraper.quota import QuotaService, format_course_key
 from boun_scrape.storage.database import DatabaseManager
 from boun_scrape.storage.repository import CourseRepository
@@ -180,29 +186,88 @@ class ScrapeScheduler:
         if self.is_running:
             self._wake_event.set()
 
-    async def _resolve_target_term(self, requested_term: str | None) -> str:
-        """Resolve academic term from parameter, default setting, live discovery, or cached terms."""
+    async def _resolve_target_term(
+        self, requested_term: str | None
+    ) -> tuple[str, dict[str, str] | None]:
+        """Resolve academic term and optionally return prefetched ASP.NET ViewState."""
         target_term = requested_term or self.default_term
         if target_term:
-            return target_term
+            return target_term, None
 
         try:
-            discovered = await discover_terms(self.client)
+            vs_dict, discovered = await fetch_semester_page(self.client)
         except Exception as exc:
             logger.warning("discover_terms failed: %s. Falling back to cached terms.", exc)
-            discovered = []
+            vs_dict, discovered = {}, []
 
         if discovered:
-            return discovered[0]
+            return discovered[0], vs_dict or None
 
         cached_terms = await asyncio.to_thread(self.repository.get_terms)
         if cached_terms:
             logger.info("Using latest cached term: %s", cached_terms[0])
-            return cached_terms[0]
+            return cached_terms[0], None
 
         raise ScrapeSchedulerError(
             "No academic terms discovered from portal or cached in database."
         )
+
+    async def _should_crawl_catalog(self, crawl_catalog: bool, respect_freshness_ttl: bool) -> bool:
+        """Determine whether to crawl university catalog pages for this cycle."""
+        if not (crawl_catalog and self.settings.scrape_catalog and self._enable_catalog_crawl):
+            return False
+        if not respect_freshness_ttl:
+            return True
+        refresh_hours = getattr(self.settings, "catalog_refresh_hours", 168)
+        if refresh_hours <= 0:
+            return True
+        latest_updated = await asyncio.to_thread(self.repository.get_catalog_last_updated_at)
+        if _is_iso_fresh(latest_updated, refresh_hours):
+            logger.info(
+                "Skipping university catalog crawl (fresh within %dh TTL; latest=%s)",
+                refresh_hours,
+                latest_updated,
+            )
+            return False
+        return True
+
+    def _quarantine_collapsed_departments(
+        self,
+        target_term: str,
+        result: TermScrapeResult,
+        previous_courses: list[Course],
+    ) -> None:
+        """Quarantine active departments suffering catastrophic drop to prevent data purge."""
+        new_counts: dict[str, int] = {}
+        for c in result.courses:
+            new_counts[c.department] = new_counts.get(c.department, 0) + 1
+        prev_counts: dict[str, int] = {}
+        for c in previous_courses:
+            prev_counts[c.department] = prev_counts.get(c.department, 0) + 1
+
+        for dept_code in list(result.succeeded_departments):
+            prev_count = prev_counts.get(dept_code, 0)
+            new_count = new_counts.get(dept_code, 0)
+            is_collapsed = (
+                (prev_count > 5 and new_count == 0)
+                or (prev_count >= 15 and new_count <= max(1, int(prev_count * 0.2)))
+            )
+            if is_collapsed:
+                logger.error(
+                    "Collapse quarantine triggered for department %s in term %s: "
+                    "had %d courses in DB, scraped %d. Quarantining department to prevent data purge.",
+                    dept_code,
+                    target_term,
+                    prev_count,
+                    new_count,
+                )
+                result.quarantined_departments.append(dept_code)
+                result.succeeded_departments.remove(dept_code)
+                result.failed_departments.append(dept_code)
+
+        if result.quarantined_departments:
+            quarantined_set = set(result.quarantined_departments)
+            result.courses = [c for c in result.courses if c.department not in quarantined_set]
 
     async def _scrape_and_compute_deltas(
         self,
@@ -211,6 +276,8 @@ class ScrapeScheduler:
         skip_already_scraped: bool,
         run_id: str,
         crawl_catalog: bool = True,
+        prefetched_viewstate: dict[str, str] | None = None,
+        respect_freshness_ttl: bool = False,
     ) -> tuple[TermScrapeResult, list[CourseDeltaEvent]]:
         """Run portal scraping pipeline and calculate delta events against prior successful term data."""
         self._current_progress = {"completed": 0, "total": 0, "department": None}
@@ -229,6 +296,11 @@ class ScrapeScheduler:
             )
 
         cached_depts = await asyncio.to_thread(self.repository.get_departments, target_term)
+        historical_depts = (
+            None
+            if cached_depts
+            else await asyncio.to_thread(self.repository.get_known_departments)
+        )
         completed_codes = (
             await asyncio.to_thread(self.repository.get_completed_department_codes, target_term)
             if skip_already_scraped
@@ -244,6 +316,8 @@ class ScrapeScheduler:
             target_departments=target_departments,
             skip_already_scraped=skip_already_scraped,
             completed_department_codes=completed_codes,
+            prefetched_viewstate=prefetched_viewstate,
+            historical_departments=historical_depts,
         )
 
         previous_courses = await asyncio.to_thread(self.repository.get_courses_by_term, target_term)
@@ -251,25 +325,30 @@ class ScrapeScheduler:
 
         # Enrich courses with Desc. intermediate links, syllabus PDFs/text, and university catalog descriptions
         if any(c.desc_url for c in result.courses):
-            existing_syllabi = await asyncio.to_thread(
-                self.repository.get_syllabi_by_urls,
-                None,
-                include_raw_bytes=False,
+            async def _load_syllabi_meta(urls: list[str]) -> dict[str, Any]:
+                return await asyncio.to_thread(
+                    self.repository.get_syllabi_by_urls,
+                    urls,
+                    include_raw_bytes=False,
+                    include_text=False,
+                )
+
+            desc_ttl = (
+                getattr(self.settings, "desc_refresh_hours", 24)
+                if respect_freshness_ttl
+                else 0
             )
             _, updated_syllabi = await enrich_courses_with_descriptions_and_syllabi(
                 self.client,
                 result.courses,
-                existing_syllabi_by_url=existing_syllabi,
+                existing_syllabi_loader=_load_syllabi_meta,
                 previous_courses_by_key=prev_by_key,
                 concurrency=self.settings.max_concurrency,
+                desc_refresh_hours=desc_ttl,
             )
             result.updated_syllabi = updated_syllabi
 
-        should_crawl_catalog = (
-            crawl_catalog
-            and self.settings.scrape_catalog
-            and self._enable_catalog_crawl
-        )
+        should_crawl_catalog = await self._should_crawl_catalog(crawl_catalog, respect_freshness_ttl)
         existing_catalog = await asyncio.to_thread(self.repository.get_catalog_descriptions)
         if should_crawl_catalog:
             catalog_map = await crawl_university_catalog(
@@ -296,39 +375,7 @@ class ScrapeScheduler:
             previous_courses_by_key=prev_by_key,
         )
 
-        # Collapse quarantine: if a department previously had > 5 courses and now has 0,
-        # quarantine it as an upstream anomaly to prevent catastrophic data purge.
-        new_counts_by_dept: dict[str, int] = {}
-        for c in result.courses:
-            new_counts_by_dept[c.department] = new_counts_by_dept.get(c.department, 0) + 1
-
-        prev_counts_by_dept: dict[str, int] = {}
-        for c in previous_courses:
-            prev_counts_by_dept[c.department] = prev_counts_by_dept.get(c.department, 0) + 1
-
-        for dept_code in list(result.succeeded_departments):
-            prev_count = prev_counts_by_dept.get(dept_code, 0)
-            new_count = new_counts_by_dept.get(dept_code, 0)
-            is_collapsed = (
-                (prev_count > 5 and new_count == 0)
-                or (prev_count >= 15 and new_count <= max(1, int(prev_count * 0.2)))
-            )
-            if is_collapsed:
-                logger.error(
-                    "Collapse quarantine triggered for department %s in term %s: "
-                    "had %d courses in DB, scraped %d. Quarantining department to prevent data purge.",
-                    dept_code,
-                    target_term,
-                    prev_count,
-                    new_count,
-                )
-                result.quarantined_departments.append(dept_code)
-                result.succeeded_departments.remove(dept_code)
-                result.failed_departments.append(dept_code)
-
-        if result.quarantined_departments:
-            quarantined_set = set(result.quarantined_departments)
-            result.courses = [c for c in result.courses if c.department not in quarantined_set]
+        self._quarantine_collapsed_departments(target_term, result, previous_courses)
 
         succeeded_set = set(result.succeeded_departments)
         filtered_previous = [c for c in previous_courses if c.department in succeeded_set]
@@ -435,6 +482,19 @@ class ScrapeScheduler:
         except Exception:
             logger.exception("Scrape %s: quota capture failed (continuing, run not affected)", run_id)
 
+    def _term_exports_exist(self, term: str) -> bool:
+        """Check whether all standard static artifact files already exist for a term."""
+        safe_term = _sanitize_term(term)
+        return all(
+            (self.export_dir / name).is_file()
+            for name in (
+                f"courses_{safe_term}.json",
+                f"courses_{safe_term}.csv",
+                f"courses_{safe_term}.db",
+                f"corpus_{safe_term}.json",
+            )
+        )
+
     async def _dispatch_artifacts_and_webhooks(
         self,
         target_term: str,
@@ -444,9 +504,13 @@ class ScrapeScheduler:
         export: bool,
         dispatch_webhooks: bool,
         run_id: str,
+        has_enrichment_updates: bool = False,
     ) -> None:
         """Generate static export files from persisted term state and trigger webhooks."""
-        if export:
+        should_export = export and (
+            bool(deltas) or has_enrichment_updates or not self._term_exports_exist(target_term)
+        )
+        if should_export:
             persisted_courses = await asyncio.to_thread(
                 self.repository.get_courses_by_term, target_term
             )
@@ -454,7 +518,7 @@ class ScrapeScheduler:
             syl_urls = list({c.syllabus_url for c in export_courses if c.syllabus_url})
             syllabi_by_url = (
                 await asyncio.to_thread(
-                    self.repository.get_syllabi_by_urls, syl_urls, include_raw_bytes=True
+                    self.repository.get_syllabi_by_urls, syl_urls, include_raw_bytes=False
                 )
                 if syl_urls
                 else {}
@@ -468,10 +532,15 @@ class ScrapeScheduler:
                 output_dir=self.export_dir,
                 syllabi_by_url=syllabi_by_url,
                 catalog_by_code=catalog_by_code,
+                raw_syllabi_loader=lambda urls: self.repository.get_syllabi_by_urls(
+                    urls, include_raw_bytes=True
+                ),
             )
             logger.info("Scrape %s: exported artifacts to %s", run_id, self.export_dir)
             keep_n = self.settings.export_keep_last_n if self.settings else None
             await asyncio.to_thread(prune_old_exports, self.export_dir, keep_last_n=keep_n)
+        elif export:
+            logger.info("Scrape %s: skipping export rebuild (0 deltas and term artifacts exist)", run_id)
 
         if dispatch_webhooks and self.webhook_dispatcher is not None:
             try:
@@ -492,6 +561,7 @@ class ScrapeScheduler:
         skip_already_scraped: bool = False,
         failed_only: bool = False,
         crawl_catalog: bool = True,
+        respect_freshness_ttl: bool = False,
     ) -> ScrapeRunSummary:
         """Execute a full scrape cycle with delta detection, persistence, exports, and feeds.
 
@@ -529,7 +599,7 @@ class ScrapeScheduler:
 
             try:
                 # 1. Target term resolution
-                target_term = await self._resolve_target_term(term)
+                target_term, prefetched_vs = await self._resolve_target_term(term)
                 summary.term = target_term
                 logger.info("Scrape %s: resolved term %s", run_id, target_term)
 
@@ -566,6 +636,8 @@ class ScrapeScheduler:
                     skip_already_scraped=skip_already_scraped,
                     run_id=run_id,
                     crawl_catalog=crawl_catalog,
+                    prefetched_viewstate=prefetched_vs,
+                    respect_freshness_ttl=respect_freshness_ttl,
                 )
                 logger.info(
                     "Scrape %s: finished scraping %d courses, %d changes detected",
@@ -604,6 +676,7 @@ class ScrapeScheduler:
                     export=export,
                     dispatch_webhooks=dispatch_webhooks,
                     run_id=run_id,
+                    has_enrichment_updates=bool(result.updated_syllabi or result.catalog_descriptions),
                 )
 
                 logger.info(
@@ -764,7 +837,7 @@ class ScrapeScheduler:
                 break
 
             try:
-                await self.execute_scrape_cycle()
+                await self.execute_scrape_cycle(respect_freshness_ttl=True)
             except asyncio.CancelledError:
                 break
             except ScrapeAlreadyRunningError:

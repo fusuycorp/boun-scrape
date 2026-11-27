@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import email.utils
 import random
 import shlex
+import time
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import parse_qs, urlparse
@@ -231,6 +232,7 @@ class BounScraperClient:
         self.max_jitter = max_jitter if max_jitter is not None else cfg.max_jitter
         self.max_retries = max_retries if max_retries is not None else 3
         self.retry_backoff_base = retry_backoff_base if retry_backoff_base is not None else 0.5
+        self._rate_limit_until: float = 0.0
 
         # Parse initial cookies
         initial_cookies = parse_cookie_file(self.cookies_path) if self.cookies_path else {}
@@ -404,6 +406,25 @@ class BounScraperClient:
             )
         return self._process_response(response)
 
+    async def _wait_for_rate_limit(self) -> None:
+        """Pause if another concurrent worker observed a 429/503 Retry-After cooldown."""
+        remaining = self._rate_limit_until - time.monotonic()
+        if remaining > 0.0:
+            await asyncio.sleep(remaining)
+
+    def _record_rate_limit(self, err: Exception) -> None:
+        """Advance shared monotonic cooldown gate when upstream signals rate-limiting or overload."""
+        if not isinstance(err, BounHttpError) or err.status_code not in (429, 503):
+            return
+        if err.retry_after is not None:
+            delay = _cap_retry_after(err.retry_after) or 0.0
+        elif err.status_code == 429 and self.retry_backoff_base > 0.0:
+            delay = min(self.retry_backoff_base, _MAX_RETRY_AFTER_SECONDS)
+        else:
+            return
+        if delay > 0.0:
+            self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + delay)
+
     def _compute_retry_backoff(self, err: Exception, attempt: int) -> float:
         """Compute bounded retry backoff delay in seconds."""
         if isinstance(err, BounHttpError) and err.retry_after is not None:
@@ -423,13 +444,14 @@ class BounScraperClient:
         retries: int | None = None,
         allow_304: bool = False,
     ) -> httpx.Response:
-        """Execute GET/POST request with jitter, status validation, and bounded exponential backoff."""
+        """Execute GET/POST request with jitter, shared rate-limit gate, and bounded exponential backoff."""
         target_url = self._validate_url(url)
         last_exception: Exception | None = None
         effective_retries = retries if retries is not None else self.max_retries
         action_verb = "request" if method == "GET" else "post"
 
         for attempt in range(1, effective_retries + 1):
+            await self._wait_for_rate_limit()
             await self._apply_jitter()
             try:
                 if method == "GET":
@@ -447,6 +469,7 @@ class BounScraperClient:
                     and err.status_code != 429
                 ):
                     raise
+                self._record_rate_limit(err)
                 last_exception = err
                 if attempt >= effective_retries:
                     break

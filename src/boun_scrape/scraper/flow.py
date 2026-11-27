@@ -118,10 +118,15 @@ DEFAULT_KNOWN_DEPARTMENT_CODES: list[tuple[str, str]] = [
 ]
 
 
+async def fetch_semester_page(client: BounScraperClient) -> tuple[dict[str, str], list[str]]:
+    """Fetch schedule semester page once and extract both ASP.NET ViewState and term list."""
+    response = await client.get(SCHEDULE_SEMESTER_URL)
+    return extract_viewstate_and_semesters(response.text)
+
+
 async def discover_terms(client: BounScraperClient) -> list[str]:
     """Discover available academic terms from the schedule semester page."""
-    response = await client.get(SCHEDULE_SEMESTER_URL)
-    _, terms = extract_viewstate_and_semesters(response.text)
+    _, terms = await fetch_semester_page(client)
     return terms
 
 
@@ -134,11 +139,19 @@ async def check_portal_canary(client: BounScraperClient) -> bool:
         return False
 
 
-async def fetch_departments(client: BounScraperClient, term: str) -> list[Department]:
+async def fetch_departments(
+    client: BounScraperClient,
+    term: str,
+    *,
+    prefetched_viewstate: dict[str, str] | None = None,
+) -> list[Department]:
     """Fetch the list of departments offering courses in a given term."""
-    # Step 1: Initial GET to obtain ASP.NET ViewState and token fields
-    init_resp = await client.get(SCHEDULE_SEMESTER_URL)
-    vs_dict, _ = extract_viewstate_and_semesters(init_resp.text)
+    # Step 1: Reuse ViewState from discover_terms when available, avoiding a duplicate GET
+    if prefetched_viewstate and prefetched_viewstate.get("__VIEWSTATE"):
+        vs_dict = prefetched_viewstate
+    else:
+        init_resp = await client.get(SCHEDULE_SEMESTER_URL)
+        vs_dict, _ = extract_viewstate_and_semesters(init_resp.text)
 
     token = client.recaptcha_token
 
@@ -215,16 +228,19 @@ async def _resolve_pipeline_departments(
     target_departments: list[str] | None,
     skip_already_scraped: bool,
     completed_department_codes: set[str] | None,
+    *,
+    prefetched_viewstate: dict[str, str] | None = None,
+    historical_departments: list[Department] | None = None,
 ) -> list[Department]:
     """Fetch and filter the list of target departments for scrape_term_pipeline."""
     departments: list[Department] = []
     fetch_error: Exception | None = None
     try:
-        departments = await fetch_departments(client, term)
+        departments = await fetch_departments(client, term, prefetched_viewstate=prefetched_viewstate)
     except Exception as exc:
         fetch_error = exc
         logger.warning(
-            "fetch_departments failed for term %s: %s. Attempting fallback to cached/heuristic departments.",
+            "fetch_departments failed for term %s: %s. Attempting fallback to cached/historical/heuristic departments.",
             term,
             exc,
         )
@@ -232,14 +248,21 @@ async def _resolve_pipeline_departments(
     if not departments:
         if cached_departments:
             logger.info(
-                "Using %d cached/heuristic departments for term %s (live discovery blocked/unavailable)",
+                "Using %d cached departments for term %s (live discovery blocked/unavailable)",
                 len(cached_departments),
                 term,
             )
             departments = cached_departments
+        elif historical_departments:
+            logger.info(
+                "Using %d historically known DB departments for term %s (live discovery blocked/unavailable)",
+                len(historical_departments),
+                term,
+            )
+            departments = historical_departments
         else:
             logger.warning(
-                "No cached departments found for term %s and live discovery failed (%s). "
+                "No cached/historical departments found for term %s and live discovery failed (%s). "
                 "Dropping into heuristic mode using %d default known Boğaziçi departments.",
                 term,
                 fetch_error or "no departments returned",
@@ -413,6 +436,8 @@ async def scrape_term_pipeline(
     target_departments: list[str] | None = None,
     skip_already_scraped: bool = False,
     completed_department_codes: set[str] | None = None,
+    prefetched_viewstate: dict[str, str] | None = None,
+    historical_departments: list[Department] | None = None,
 ) -> TermScrapeResult:
     """Execute end-to-end term scraping pipeline with concurrency rate-limiting."""
     departments = await _resolve_pipeline_departments(
@@ -422,6 +447,8 @@ async def scrape_term_pipeline(
         target_departments,
         skip_already_scraped,
         completed_department_codes,
+        prefetched_viewstate=prefetched_viewstate,
+        historical_departments=historical_departments,
     )
     if not departments:
         logger.info("No departments remaining to scrape for term %s after filters", term)

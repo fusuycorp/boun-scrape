@@ -8,7 +8,8 @@ import json
 import logging
 import socket
 import urllib.parse
-from datetime import UTC, datetime
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from bs4 import BeautifulSoup
@@ -448,42 +449,112 @@ def _reconcile_course_syllabi(
     return updated_syllabi
 
 
+def _is_iso_fresh(iso_ts: str | None, max_age_hours: int) -> bool:
+    """Return True when an ISO/SQLite UTC timestamp is newer than max_age_hours."""
+    if not iso_ts or max_age_hours <= 0:
+        return False
+    raw = iso_ts.strip().replace(" ", "T")
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - dt) < timedelta(hours=max_age_hours)
+
+
+def _partition_fresh_desc_courses(
+    client_base_url: str,
+    courses: list[Course],
+    prev_by_key: dict[tuple[str, str, str], Course],
+    cached_syllabi: dict[str, CourseSyllabus],
+    desc_refresh_hours: int,
+) -> tuple[list[str], set[tuple[str, str, str]]]:
+    """Carry forward fresh unchanged desc/syllabus links and return desc URLs still needing fetch."""
+    fresh_keys: set[tuple[str, str, str]] = set()
+    urls_to_fetch: list[str] = []
+    seen_urls: set[str] = set()
+
+    for course in courses:
+        if not course.desc_url:
+            continue
+        abs_desc = _resolve_url(client_base_url, course.desc_url)
+        key = (course.department, course.course_code, course.section)
+        prev = prev_by_key.get(key)
+        prev_syl = cached_syllabi.get(prev.syllabus_url) if (prev and prev.syllabus_url) else None
+        if (
+            desc_refresh_hours > 0
+            and prev is not None
+            and prev.desc_url == abs_desc
+            and prev_syl is not None
+            and _is_iso_fresh(prev_syl.fetched_at, desc_refresh_hours)
+        ):
+            course.desc_url = abs_desc
+            course.description_link_url = prev.description_link_url
+            course.syllabus_url = prev.syllabus_url
+            course.syllabus_hash = prev.syllabus_hash
+            fresh_keys.add(key)
+            continue
+        if abs_desc not in seen_urls:
+            seen_urls.add(abs_desc)
+            urls_to_fetch.append(abs_desc)
+
+    return urls_to_fetch, fresh_keys
+
+
 async def enrich_courses_with_descriptions_and_syllabi(
     client: BounScraperClient,
     courses: list[Course],
     *,
     existing_syllabi_by_url: dict[str, CourseSyllabus] | None = None,
+    existing_syllabi_loader: Callable[[list[str]], Awaitable[dict[str, CourseSyllabus]]] | None = None,
     previous_courses_by_key: dict[tuple[str, str, str], Course] | None = None,
     concurrency: int = 10,
     external_client: httpx.AsyncClient | None = None,
     max_syllabus_bytes: int = MAX_SYLLABUS_BYTES,
+    desc_refresh_hours: int = 0,
 ) -> tuple[list[Course], list[CourseSyllabus]]:
     """Follow Desc. links and syllabus downloads for courses, returning updated syllabi.
 
     - Deduplicates requests by desc_url and syllabus_url.
+    - Optionally skips recently verified unchanged desc_url/syllabus pairs (desc_refresh_hours).
+    - Loads cached syllabus metadata lazily strictly for URLs needed by this batch.
     - Uses conditional HTTP headers (ETag / Last-Modified) and SHA-256 checks so
       unchanged PDFs are never re-parsed or rewritten to SQLite on consecutive scrapes.
-    - Enforces SSRF scheme/IP checks and payload size caps on external syllabus downloads.
     """
     if not courses:
         return courses, []
 
-    existing_syllabi = existing_syllabi_by_url or {}
+    existing_syllabi: dict[str, CourseSyllabus] = dict(existing_syllabi_by_url or {})
     prev_by_key = previous_courses_by_key or {}
     sem = asyncio.Semaphore(max(1, concurrency))
 
-    unique_desc_urls = list(
-        dict.fromkeys(_resolve_url(client.base_url, c.desc_url) for c in courses if c.desc_url)
+    if desc_refresh_hours > 0 and existing_syllabi_loader is not None:
+        prior_urls = list(dict.fromkeys(c.syllabus_url for c in prev_by_key.values() if c.syllabus_url))
+        missing_prior = [u for u in prior_urls if u not in existing_syllabi]
+        if missing_prior:
+            existing_syllabi.update(await existing_syllabi_loader(missing_prior))
+
+    unique_desc_urls, fresh_keys = _partition_fresh_desc_courses(
+        client.base_url, courses, prev_by_key, existing_syllabi, desc_refresh_hours
     )
     if not unique_desc_urls:
         return courses, []
 
     desc_results, failed_desc_urls = await _fetch_desc_pages(client, unique_desc_urls, sem)
+    stale_courses = [c for c in courses if (c.department, c.course_code, c.section) not in fresh_keys]
     unique_syllabus_urls = _apply_desc_links_to_courses(
-        client.base_url, courses, desc_results, failed_desc_urls, prev_by_key
+        client.base_url, stale_courses, desc_results, failed_desc_urls, prev_by_key
     )
     if not unique_syllabus_urls:
         return courses, []
+
+    if existing_syllabi_loader is not None:
+        missing_urls = [u for u in unique_syllabus_urls if u not in existing_syllabi]
+        if missing_urls:
+            existing_syllabi.update(await existing_syllabi_loader(missing_urls))
 
     owns_ext = external_client is None
     ext_client = external_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
@@ -502,7 +573,7 @@ async def enrich_courses_with_descriptions_and_syllabi(
             await ext_client.aclose()
 
     updated_syllabi = _reconcile_course_syllabi(
-        courses, fetched_syllabi, dirty_urls, failed_syl_urls, prev_by_key, existing_syllabi
+        stale_courses, fetched_syllabi, dirty_urls, failed_syl_urls, prev_by_key, existing_syllabi
     )
     return courses, updated_syllabi
 

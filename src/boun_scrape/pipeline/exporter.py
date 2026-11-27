@@ -7,11 +7,12 @@ import os
 import sqlite3
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from boun_scrape.domain.events import CourseDeltaEvent
-from boun_scrape.domain.models import CatalogDescription, Course, CourseSyllabus
+from boun_scrape.domain.models import CatalogDescription, Course, CourseSyllabus, _slot_sort_key
 from boun_scrape.pipeline.delta import course_slot_to_dict, course_to_dict
 from boun_scrape.scraper.parser import normalize_course_code
 from boun_scrape.storage.database import DatabaseManager
@@ -279,7 +280,7 @@ def export_corpus_json(
         cat = catalog_map.get(normalize_course_code(course.course_code))
         slots = sorted(
             [course_slot_to_dict(s) for s in course.slots],
-            key=lambda s: (s["day"], s["hour"], s["room"], s["slot_title"], s["instructor"]),
+            key=_slot_sort_key,
         )
         records.append(
             {
@@ -334,30 +335,14 @@ def generate_all_exports(
     *,
     syllabi_by_url: dict[str, CourseSyllabus] | None = None,
     catalog_by_code: dict[str, CatalogDescription] | None = None,
+    raw_syllabi_loader: Callable[[list[str]], dict[str, CourseSyllabus]] | None = None,
 ) -> dict[str, Path]:
-    """Generate all standard export artifacts (JSON, CSV, SQLite, Corpus, and optional Deltas).
-
-    Args:
-        term: Academic term string.
-        courses: List of Course domain objects.
-        deltas: Optional list of CourseDeltaEvent objects.
-        output_dir: Destination directory for artifacts.
-        syllabi_by_url: Optional cached syllabi map keyed by syllabus_url.
-        catalog_by_code: Optional catalog descriptions map keyed by normalized course_code.
-
-    Returns:
-        Dictionary mapping artifact format keys ('json', 'csv', 'sqlite', 'corpus', 'deltas') to Paths.
-    """
+    """Generate all standard export artifacts (JSON, CSV, SQLite, Corpus, and optional Deltas)."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_term = _sanitize_term(term)
 
-    syl_urls = {c.syllabus_url for c in courses if c.syllabus_url}
-    matched_syllabi = (
-        [s for url, s in syllabi_by_url.items() if url in syl_urls]
-        if syllabi_by_url
-        else None
-    )
+    syl_urls = list(dict.fromkeys(c.syllabus_url for c in courses if c.syllabus_url))
     matched_codes = {normalize_course_code(c.course_code) for c in courses}
     matched_catalog = (
         [cat for code, cat in catalog_by_code.items() if code in matched_codes]
@@ -368,13 +353,6 @@ def generate_all_exports(
     results: dict[str, Path] = {
         "json": export_courses_json(courses, out_dir / f"courses_{safe_term}.json"),
         "csv": export_courses_csv(courses, out_dir / f"courses_{safe_term}.csv"),
-        "sqlite": export_courses_sqlite(
-            term,
-            courses,
-            out_dir / f"courses_{safe_term}.db",
-            syllabi=matched_syllabi,
-            catalog_descriptions=matched_catalog,
-        ),
         "corpus": export_corpus_json(
             courses,
             out_dir / f"corpus_{safe_term}.json",
@@ -382,6 +360,23 @@ def generate_all_exports(
             catalog_by_code=catalog_by_code,
         ),
     }
+
+    if raw_syllabi_loader is not None and syl_urls:
+        sqlite_syllabi_map = raw_syllabi_loader(syl_urls)
+        matched_syllabi: list[CourseSyllabus] | None = list(sqlite_syllabi_map.values())
+    elif syllabi_by_url:
+        syl_url_set = set(syl_urls)
+        matched_syllabi = [s for url, s in syllabi_by_url.items() if url in syl_url_set]
+    else:
+        matched_syllabi = None
+
+    results["sqlite"] = export_courses_sqlite(
+        term,
+        courses,
+        out_dir / f"courses_{safe_term}.db",
+        syllabi=matched_syllabi,
+        catalog_descriptions=matched_catalog,
+    )
 
     if deltas is not None:
         results["deltas"] = export_deltas_json(

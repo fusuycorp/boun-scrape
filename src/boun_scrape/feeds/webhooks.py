@@ -31,6 +31,36 @@ class WebhookDeliveryResult:
     error_message: str | None = None
 
 
+_NON_RETRYABLE_STATUSES = frozenset({400, 401, 403, 404, 410, 413, 422})
+MAX_WEBHOOK_DELTAS_PER_BATCH = 100
+MAX_WEBHOOK_BATCH_BYTES = 512 * 1024  # 512 KiB safety margin under downstream 2 MiB cap
+
+
+def _chunk_delta_dicts(
+    delta_dicts: list[dict[str, Any]],
+    *,
+    max_items: int = MAX_WEBHOOK_DELTAS_PER_BATCH,
+    max_bytes: int = MAX_WEBHOOK_BATCH_BYTES,
+) -> list[list[dict[str, Any]]]:
+    """Split serialized delta dicts into bounded batches that stay safely below payload limits."""
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_bytes = 256  # envelope overhead
+
+    for item in delta_dicts:
+        item_bytes = len(json.dumps(item, ensure_ascii=False, default=str).encode("utf-8")) + 2
+        if current and (len(current) >= max_items or current_bytes + item_bytes > max_bytes):
+            batches.append(current)
+            current = []
+            current_bytes = 256
+        current.append(item)
+        current_bytes += item_bytes
+
+    if current:
+        batches.append(current)
+    return batches
+
+
 def compute_hmac_signature(secret: str, payload_bytes: bytes) -> str:
     """Compute HMAC-SHA256 signature for webhook payload."""
     h = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256)
@@ -159,6 +189,8 @@ class WebhookDispatcher:
                     )
 
                 last_error = f"HTTP {response.status_code}: {response.text[:200]}"
+                if response.status_code in _NON_RETRYABLE_STATUSES:
+                    break
             except (httpx.TransportError, httpx.TimeoutException) as exc:
                 last_error = f"{type(exc).__name__}: {str(exc)}"
             except Exception as exc:
@@ -243,31 +275,40 @@ class WebhookDispatcher:
         deltas: list[CourseDeltaEvent],
         term: str | None = None,
     ) -> list[WebhookDeliveryResult]:
-        """Dispatch detected course changes envelope to webhooks."""
+        """Dispatch detected course changes in bounded envelopes to webhooks."""
         if not deltas or not self.urls:
             return []
 
-        envelope = {
-            "event": "courses.deltas",
-            "term": term or (deltas[0].term if deltas else ""),
-            "count": len(deltas),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "deltas": [
-                {
-                    "change_type": d.change_type.value if hasattr(d.change_type, "value") else str(d.change_type),
-                    "term": d.term,
-                    "department": d.department,
-                    "course_code": d.course_code,
-                    "section": d.section,
-                    "timestamp": d.timestamp,
-                    "old_value": d.old_value,
-                    "new_value": d.new_value,
-                    "details": d.details,
-                }
-                for d in deltas
-            ],
-        }
-        return await self.dispatch(envelope, event_type="courses.deltas")
+        delta_dicts = [
+            {
+                "change_type": d.change_type.value if hasattr(d.change_type, "value") else str(d.change_type),
+                "term": d.term,
+                "department": d.department,
+                "course_code": d.course_code,
+                "section": d.section,
+                "timestamp": d.timestamp,
+                "old_value": d.old_value,
+                "new_value": d.new_value,
+                "details": d.details,
+            }
+            for d in deltas
+        ]
+        batches = _chunk_delta_dicts(delta_dicts)
+        resolved_term = term or (deltas[0].term if deltas else "")
+        all_results: list[WebhookDeliveryResult] = []
+        for idx, batch in enumerate(batches, start=1):
+            envelope = {
+                "event": "courses.deltas",
+                "term": resolved_term,
+                "count": len(batch),
+                "batch_index": idx,
+                "batch_total": len(batches),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "deltas": batch,
+            }
+            batch_results = await self.dispatch(envelope, event_type="courses.deltas")
+            all_results.extend(batch_results)
+        return all_results
 
     async def dispatch_run_summary(
         self,

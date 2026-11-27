@@ -196,14 +196,21 @@ class QuotaService:
                     bypass_cache=bypass_cache,
                 )
 
-        keys = [format_course_key(a, c, s) for _, a, c, s in items]
+        unique_items: list[tuple[str, tuple[str, str, str, str]]] = []
+        seen_keys: set[str] = set()
+        for item in items:
+            key = format_course_key(item[1], item[2], item[3])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique_items.append((key, item))
+
         results = await asyncio.gather(
-            *[_fetch_single(t, a, c, s) for t, a, c, s in items],
+            *[_fetch_single(*item) for _, item in unique_items],
             return_exceptions=True,
         )
 
         output: dict[str, list[QuotaRecord]] = {}
-        for key, result in zip(keys, results):
+        for (key, _), result in zip(unique_items, results):
             if isinstance(result, BaseException):
                 logger.warning("Batch quota lookup failed for %s: %s", key, result)
                 output[key] = []

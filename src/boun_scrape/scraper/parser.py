@@ -2,7 +2,7 @@
 
 import re
 import urllib.parse
-from bs4 import BeautifulSoup, Comment, Tag
+from bs4 import BeautifulSoup, Comment, SoupStrainer, Tag
 
 from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord
 from boun_scrape.scraper.slot_tokenizer import build_slots
@@ -278,7 +278,7 @@ def parse_schedules_from_html(
     if not html:
         return []
 
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("tr"))
     courses: list[Course] = []
     courses_by_key: dict[tuple[str, str], Course] = {}
     last_key: tuple[str, str] | None = None
@@ -428,62 +428,60 @@ def parse_quota_from_html(html: str) -> list[QuotaRecord]:
     if not html:
         return []
 
-    soup = BeautifulSoup(html, "html.parser")
-    tables = soup.find_all("table")
-    if not tables:
+    soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("tr"))
+    rows = soup.find_all("tr", class_=["schtd", "schtd2"])
+    if not rows:
         return []
 
     quota_records: list[QuotaRecord] = []
-    # Search in tables for schtd / schtd2 rows
-    for table in tables:
-        for tr in table.find_all("tr", class_=["schtd", "schtd2"]):
-            tds = tr.find_all("td")
-            if len(tds) < 4:
-                continue
+    for tr in rows:
+        tds = tr.find_all("td")
+        if len(tds) < 4:
+            continue
 
-            dept = tds[0].get_text(strip=True)
-            status = tds[1].get_text(strip=True)
-            quota_val = tds[2].get_text(strip=True)
-            current_val = tds[3].get_text(strip=True)
+        dept = tds[0].get_text(strip=True)
+        status = tds[1].get_text(strip=True)
+        quota_val = tds[2].get_text(strip=True)
+        current_val = tds[3].get_text(strip=True)
 
-            status_lower = status.lower()
-            quota_lower = quota_val.lower()
+        status_lower = status.lower()
+        quota_lower = quota_val.lower()
 
-            is_consent = "consent" in quota_lower or "consent" in status_lower
-            is_unlimited = "unlimited" in quota_lower or "unlimited" in status_lower
+        is_consent = "consent" in quota_lower or "consent" in status_lower
+        is_unlimited = "unlimited" in quota_lower or "unlimited" in status_lower
 
-            quota_numeric: int | None = None
-            current_numeric: int | None = None
+        quota_numeric: int | None = None
+        current_numeric: int | None = None
 
-            m_quota = re.search(r"\d+", quota_val)
-            if m_quota:
-                quota_numeric = int(m_quota.group())
-            m_curr = re.search(r"\d+", current_val)
-            if m_curr:
-                current_numeric = int(m_curr.group())
+        m_quota = re.search(r"\d+", quota_val)
+        if m_quota:
+            quota_numeric = int(m_quota.group())
+        m_curr = re.search(r"\d+", current_val)
+        if m_curr:
+            current_numeric = int(m_curr.group())
 
-            available: int | None = None
-            if (
-                quota_numeric is not None
-                and current_numeric is not None
-                and not is_consent
-                and not is_unlimited
-            ):
-                available = quota_numeric - current_numeric
+        available: int | None = None
+        if (
+            quota_numeric is not None
+            and current_numeric is not None
+            and not is_consent
+            and not is_unlimited
+        ):
+            available = quota_numeric - current_numeric
 
-            quota_records.append(
-                QuotaRecord(
-                    department=dept,
-                    status=status,
-                    quota=quota_val,
-                    current=current_val,
-                    quota_numeric=quota_numeric,
-                    current_numeric=current_numeric,
-                    is_consent=is_consent,
-                    is_unlimited=is_unlimited,
-                    available=available,
-                )
+        quota_records.append(
+            QuotaRecord(
+                department=dept,
+                status=status,
+                quota=quota_val,
+                current=current_val,
+                quota_numeric=quota_numeric,
+                current_numeric=current_numeric,
+                is_consent=is_consent,
+                is_unlimited=is_unlimited,
+                available=available,
             )
+        )
 
     return quota_records
 
