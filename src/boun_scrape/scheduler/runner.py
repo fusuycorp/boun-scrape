@@ -46,6 +46,29 @@ from boun_scrape.storage.repository import CourseRepository
 logger = logging.getLogger(__name__)
 
 
+def _parse_utc_timestamp(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a timezone-aware UTC datetime."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def _extract_run_timestamp(run: ScrapeRunSummary | None) -> datetime | None:
+    """Return the most recent valid UTC timestamp from a persisted ScrapeRunSummary."""
+    if not isinstance(run, ScrapeRunSummary):
+        return None
+    return _parse_utc_timestamp(run.completed_at) or _parse_utc_timestamp(run.started_at)
+
+
 class ScrapeSchedulerError(Exception):
     """Base exception for scheduler execution errors."""
 
@@ -122,6 +145,27 @@ class ScrapeScheduler:
         self._next_run_time: datetime | None = None
         self._run_count: int = 0
         self._current_progress: dict[str, Any] | None = None
+        self._hydrate_last_run_from_repo()
+
+    def _apply_persisted_run(self, latest: ScrapeRunSummary | None) -> bool:
+        """Advance in-memory last-run telemetry when a persisted run is newer."""
+        persisted_ts = _extract_run_timestamp(latest)
+        if persisted_ts is None:
+            return False
+        if self._last_run_time is None or persisted_ts > self._last_run_time:
+            self._last_run_time = persisted_ts
+            self._last_run_summary = latest
+            return True
+        return False
+
+    def _hydrate_last_run_from_repo(self) -> None:
+        """Seed last-run metadata from persisted history so restarts retain schedule cadence."""
+        try:
+            latest = self.repository.get_latest_run()
+        except Exception:
+            logger.debug("Skipping initial last-run hydration: repository read failed", exc_info=True)
+            return
+        self._apply_persisted_run(latest)
 
     @property
     def is_running(self) -> bool:
@@ -857,41 +901,67 @@ class ScrapeScheduler:
             delay = (next_dt - now).total_seconds()
             return max(0.0, delay)
 
-        self._next_run_time = now + timedelta(seconds=self.interval_seconds)
-        return max(0.0, float(self.interval_seconds))
+        interval = max(0.0, float(self.interval_seconds))
+        if self._last_run_time is not None:
+            elapsed = (now - self._last_run_time).total_seconds()
+            delay = min(interval, max(0.0, interval - elapsed))
+        else:
+            delay = interval
+
+        self._next_run_time = now + timedelta(seconds=delay)
+        return delay
+
+    def _safe_compute_delay(self) -> float:
+        """Compute next schedule delay with safe fallback on unexpected errors."""
+        try:
+            return self._compute_next_delay()
+        except Exception:
+            logger.exception("Failed to compute next schedule delay, falling back to %ds", self.interval_seconds)
+            return max(0.0, float(self.interval_seconds))
+
+    async def _refresh_persisted_run(self) -> bool:
+        """Refresh persisted latest run off the event loop; return True if advanced."""
+        if self.cron_expression:
+            return False
+        try:
+            latest = await asyncio.to_thread(self.repository.get_latest_run)
+            return self._apply_persisted_run(latest)
+        except Exception:
+            logger.debug("Could not refresh persisted latest run before delay calculation", exc_info=True)
+            return False
+
+    async def _sleep_until_wake(self, timeout: float) -> bool:
+        """Wait for wake event or timeout; return True if woken, False on timeout."""
+        try:
+            await asyncio.wait_for(self._wake_event.wait(), timeout=timeout)
+            return True
+        except TimeoutError:
+            return False
 
     async def _schedule_loop(self) -> None:
         """Continuous background execution loop."""
-        while self._daemon_state == SchedulerDaemonState.RUNNING:
-            self._wake_event.clear()
-            try:
-                delay = self._compute_next_delay()
-            except Exception:
-                logger.exception("Failed to compute next schedule delay, falling back to %ds", self.interval_seconds)
-                delay = max(0.0, float(self.interval_seconds))
+        try:
+            while self._daemon_state == SchedulerDaemonState.RUNNING:
+                self._wake_event.clear()
+                delay = self._safe_compute_delay()
+                if await self._refresh_persisted_run():
+                    delay = self._safe_compute_delay()
 
-            try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
-                # Woken cleanly by update_config() — recompute delay before running
-                if self._daemon_state == SchedulerDaemonState.RUNNING:
+                if await self._sleep_until_wake(delay):
                     continue
-                break
-            except TimeoutError:
-                pass
-            except asyncio.CancelledError:
-                break
+                if self._daemon_state != SchedulerDaemonState.RUNNING:
+                    break
 
-            if self._daemon_state != SchedulerDaemonState.RUNNING:
-                break
-
-            try:
-                await self.execute_scrape_cycle(respect_freshness_ttl=True)
-            except asyncio.CancelledError:
-                break
-            except ScrapeAlreadyRunningError:
-                logger.info("Scheduled scrape cycle skipped: another cycle is already active")
-            except Exception:
-                logger.exception("Scheduled scrape cycle failed")
+                try:
+                    await self.execute_scrape_cycle(respect_freshness_ttl=True)
+                except ScrapeAlreadyRunningError:
+                    logger.info("Scheduled scrape cycle skipped: another cycle is already active")
+                    # Back off briefly so an overdue tick colliding with a manual run cannot spin-loop
+                    await self._sleep_until_wake(min(30.0, max(1.0, float(self.interval_seconds))))
+                except Exception:
+                    logger.exception("Scheduled scrape cycle failed")
+        except asyncio.CancelledError:
+            return
 
     def trigger_background_cycle(self, coro_factory: Any) -> asyncio.Task[Any]:
         """Atomically reserve the cycle slot synchronously before spawning a background task."""
