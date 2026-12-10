@@ -45,6 +45,8 @@ CSV_FIELDNAMES = [
     "day",
     "hour",
     "room",
+    "session_type",
+    "slot_order",
     "slot_title",
     "slot_instructor",
 ]
@@ -144,6 +146,8 @@ def _write_courses_csv(path: Path, courses: list[Course]) -> None:
                         "day": "",
                         "hour": "",
                         "room": "",
+                        "session_type": "",
+                        "slot_order": "",
                         "slot_title": "",
                         "slot_instructor": "",
                     }
@@ -158,6 +162,8 @@ def _write_courses_csv(path: Path, courses: list[Course]) -> None:
                         "day": slot.day,
                         "hour": slot.hour,
                         "room": slot.room,
+                        "session_type": slot.session_type.value,
+                        "slot_order": slot.slot_order,
                         "slot_title": slot.slot_title or "",
                         "slot_instructor": slot.instructor or "",
                     }

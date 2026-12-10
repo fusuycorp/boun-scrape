@@ -3,40 +3,26 @@ import { api } from '../api/client';
 import { AuthContext } from './authContext';
 
 export function AuthProvider({ children }) {
-  const [token, setToken] = useState(() => localStorage.getItem('token'));
   const [user, setUser] = useState(null);
   const [authenticating, setAuthenticating] = useState(true);
 
-  const validateSession = useCallback(async (authToken) => {
-    if (!authToken) {
-      setUser(null);
-      setAuthenticating(false);
-      return;
-    }
-
+  const validateSession = useCallback(async () => {
     try {
       const meData = await api.getMe();
       setUser(meData);
-    } catch (err) {
-      const msg = err?.message || '';
-      if (msg.includes('401') || msg.includes('expired') || msg.includes('Unauthorized') || msg.includes('Not authenticated')) {
-        localStorage.removeItem('token');
-        setToken(null);
-        setUser(null);
-      }
+    } catch {
+      setUser(null);
     } finally {
       setAuthenticating(false);
     }
   }, []);
 
   useEffect(() => {
-    validateSession(token);
-  }, [token, validateSession]);
+    validateSession();
+  }, [validateSession]);
 
   useEffect(() => {
     const handleUnauthorized = () => {
-      localStorage.removeItem('token');
-      setToken(null);
       setUser(null);
       setAuthenticating(false);
     };
@@ -50,27 +36,31 @@ export function AuthProvider({ children }) {
   const login = async (username, password) => {
     setAuthenticating(true);
     try {
-      const data = await api.login(username, password);
-      const newToken = data.access_token;
-      localStorage.setItem('token', newToken);
-      setToken(newToken);
+      await api.login(username, password);
+      const meData = await api.getMe();
+      setUser(meData);
       return true;
     } catch (error) {
-      setAuthenticating(false);
+      setUser(null);
       throw error;
+    } finally {
+      setAuthenticating(false);
     }
   };
 
-  const logout = () => {
-    localStorage.removeItem('token');
-    setToken(null);
+  const logout = async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Ignore network errors while clearing client auth state
+    }
     setUser(null);
+    setAuthenticating(false);
   };
 
   return (
     <AuthContext.Provider
       value={{
-        token,
         user,
         authenticating,
         isAuthenticated: !!user,

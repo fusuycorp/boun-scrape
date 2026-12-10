@@ -1,9 +1,13 @@
 """Unit tests for schedule slot tokenization."""
 
 import pytest
-from boun_scrape.domain.models import CourseSlot
+from bs4 import BeautifulSoup
+from boun_scrape.domain.models import CourseSlot, SessionType
 from boun_scrape.scraper.slot_tokenizer import (
+    bind_rooms,
     build_slots,
+    classify_session_type,
+    extract_room_tokens,
     parse_days,
     parse_hours,
     parse_rooms,
@@ -40,6 +44,14 @@ class TestParseDays:
         assert parse_days("") == []
         assert parse_days("   ") == []
         assert parse_days(None) == []
+
+    def test_case_insensitive_and_rejects_garbage(self) -> None:
+        assert parse_days("TH") == ["Th"]
+        assert parse_days("tba") == ["TBA"]
+        assert parse_days("STSU") == ["St", "Su"]
+        assert parse_days("M, W") == ["M", "W"]
+        assert parse_days("N/A") == []
+        assert parse_days("-") == []
 
 
 class TestParseHours:
@@ -120,6 +132,82 @@ class TestParseRooms:
         assert parse_rooms("NH101", 0) == []
         assert parse_rooms("NH101", -2) == []
 
+    def test_crlf_and_combined_separators(self) -> None:
+        assert parse_rooms("NH 103\r\nHD 301\r\nHD 301", 3) == ["NH 103", "HD 301", "HD 301"]
+        assert parse_rooms("NH 103 |\nHD 301 |\nHD 301", 3) == ["NH 103", "HD 301", "HD 301"]
+        assert parse_rooms("NH 103 | | HD 301", 3) == ["NH 103", "", "HD 301"]
+
+
+class TestExtractRoomTokensDOM:
+    """Tests for DOM-first room extraction across BOUN HTML variations."""
+
+    @pytest.mark.parametrize(
+        ("td_html", "expected"),
+        [
+            ("<td><span>NH 103</span>|<span>HD 301</span>|<span>HD 301</span></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td>NH 103<br>\r\nHD 301<br>\r\nHD 301</td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><span>NH 103</span><br>\n<span>HD 301</span><br>\n<span>HD 301</span></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><span>NH 103</span>|<br><span>HD 301</span>|<br><span>HD 301</span></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td>NH 103<br>|HD 301<br>|HD 301</td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><br>NH 103<br>HD 301<br>HD 301<br></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><div>NH 103</div><div>HD 301</div><div>HD 301</div></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><p>NH 103</p><p>HD 301</p><p>HD 301</p></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td><span>NH 103</span><span>HD 301</span><span>HD 301</span></td>", ["NH 103", "HD 301", "HD 301"]),
+            ("<td>NH 103<br>&nbsp;<br>HD 301</td>", ["NH 103", "", "HD 301"]),
+            ("<td>&nbsp;<br>\r\nHD 301<br>\r\nHD 301</td>", ["", "HD 301", "HD 301"]),
+        ],
+    )
+    def test_dom_multi_room_variants(self, td_html: str, expected: list[str]) -> None:
+        cell = BeautifulSoup(td_html, "html.parser").td
+        tokens, was_delimited = extract_room_tokens(cell, 3)
+        assert bind_rooms(tokens, 3, was_delimited=was_delimited) == expected
+
+    def test_dom_lone_nbsp_remains_empty(self) -> None:
+        cell = BeautifulSoup("<td>&nbsp;</td>", "html.parser").td
+        tokens, was_delimited = extract_room_tokens(cell, 3)
+        assert tokens == []
+        assert was_delimited is False
+        assert bind_rooms(tokens, 3, was_delimited=was_delimited) == ["", "", ""]
+
+    def test_dom_single_room_in_div_or_span_replicates(self) -> None:
+        for td_html in ("<td><div>NH 103</div></td>", "<td><span>NH 103</span>&nbsp;</td>"):
+            cell = BeautifulSoup(td_html, "html.parser").td
+            tokens, was_delimited = extract_room_tokens(cell, 2)
+            assert was_delimited is False
+            assert bind_rooms(tokens, 2, was_delimited=was_delimited) == ["NH 103", "NH 103"]
+
+
+class TestClassifySessionType:
+    """Tests for parse-boundary session type classification."""
+
+    @pytest.mark.parametrize(
+        ("title", "is_cont", "expected"),
+        [
+            ("P.S.", True, SessionType.PS),
+            ("P.S.", False, SessionType.PS),
+            ("PS", True, SessionType.PS),
+            ("P.S. 1", True, SessionType.PS),
+            ("Problem Session", True, SessionType.PS),
+            ("Uygulama", True, SessionType.PS),
+            ("UYGULAMA 2", True, SessionType.PS),
+            ("LAB", True, SessionType.LAB),
+            ("LAB2", True, SessionType.LAB),
+            ("Laboratory", True, SessionType.LAB),
+            ("Laboratuvar", True, SessionType.LAB),
+            ("PSYCHOLOGY", False, SessionType.CLASS),
+            ("GENERAL CHEMISTRY LABORATORY", False, SessionType.CLASS),
+            ("WORKSHOPS IN DESIGN", False, SessionType.CLASS),
+            ("COLLABORATION SYSTEMS", False, SessionType.CLASS),
+            ("INFORMATION TECHNOLOGY INFRASTRUCTURES", False, SessionType.CLASS),
+            ("", False, SessionType.CLASS),
+            (None, True, SessionType.CLASS),
+        ],
+    )
+    def test_classify_session_type_cases(
+        self, title: str | None, is_cont: bool, expected: SessionType
+    ) -> None:
+        assert classify_session_type(title, is_continuation=is_cont) == expected
+
 
 class TestBuildSlots:
     """Tests for composite CourseSlot construction."""
@@ -134,13 +222,13 @@ class TestBuildSlots:
         )
         assert len(slots) == 3
         assert slots[0] == CourseSlot(
-            day="M", hour="1", room="NH101", slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
+            day="M", hour="1", room="NH101", session_type=SessionType.CLASS, slot_order=0, slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
         )
         assert slots[1] == CourseSlot(
-            day="W", hour="2", room="NH101", slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
+            day="W", hour="2", room="NH101", session_type=SessionType.CLASS, slot_order=1, slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
         )
         assert slots[2] == CourseSlot(
-            day="F", hour="3", room="NH101", slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
+            day="F", hour="3", room="NH101", session_type=SessionType.CLASS, slot_order=2, slot_title="CMPE 150.01", instructor="SUZAN USKUDARLI"
         )
 
     def test_two_digit_hours_with_multiple_rooms(self) -> None:
@@ -153,10 +241,10 @@ class TestBuildSlots:
         )
         assert len(slots) == 2
         assert slots[0] == CourseSlot(
-            day="T", hour="10", room="KB433", slot_title="MATH 101.01", instructor="ALP BADER"
+            day="T", hour="10", room="KB433", session_type=SessionType.CLASS, slot_order=0, slot_title="MATH 101.01", instructor="ALP BADER"
         )
         assert slots[1] == CourseSlot(
-            day="Th", hour="11", room="KB434", slot_title="MATH 101.01", instructor="ALP BADER"
+            day="Th", hour="11", room="KB434", session_type=SessionType.CLASS, slot_order=1, slot_title="MATH 101.01", instructor="ALP BADER"
         )
 
     def test_tba_course(self) -> None:
@@ -169,7 +257,7 @@ class TestBuildSlots:
         )
         assert len(slots) == 1
         assert slots[0] == CourseSlot(
-            day="TBA", hour="TBA", room="TBA", slot_title="PROJECT", instructor="STAFF"
+            day="TBA", hour="TBA", room="TBA", session_type=SessionType.CLASS, slot_order=0, slot_title="PROJECT", instructor="STAFF"
         )
 
     def test_empty_day_returns_empty(self) -> None:

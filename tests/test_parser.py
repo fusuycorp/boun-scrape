@@ -3,7 +3,7 @@
 from pathlib import Path
 import pytest
 
-from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord
+from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord, SessionType
 from boun_scrape.scraper.parser import (
     extract_viewstate_and_semesters,
     normalize_course_code,
@@ -111,19 +111,19 @@ class TestParseSchedules:
         # Total 5 slots: 3 lecture slots + 2 lab slots from continuation row
         assert len(cmpe150.slots) == 5
         assert cmpe150.slots[0] == CourseSlot(
-            day="M", hour="1", room="NH101", slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
+            day="M", hour="1", room="NH101", session_type=SessionType.CLASS, slot_order=0, slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
         )
         assert cmpe150.slots[1] == CourseSlot(
-            day="W", hour="2", room="NH102", slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
+            day="W", hour="2", room="NH102", session_type=SessionType.CLASS, slot_order=1, slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
         )
         assert cmpe150.slots[2] == CourseSlot(
-            day="F", hour="3", room="NH103", slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
+            day="F", hour="3", room="NH103", session_type=SessionType.CLASS, slot_order=2, slot_title="INTRODUCTION TO COMPUTING", instructor="SUZAN USKUDARLI"
         )
         assert cmpe150.slots[3] == CourseSlot(
-            day="Th", hour="7", room="LAB1", slot_title="LAB", instructor="ASST. TA"
+            day="Th", hour="7", room="LAB1", session_type=SessionType.LAB, slot_order=3, slot_title="LAB", instructor="ASST. TA"
         )
         assert cmpe150.slots[4] == CourseSlot(
-            day="Th", hour="8", room="LAB1", slot_title="LAB", instructor="ASST. TA"
+            day="Th", hour="8", room="LAB1", session_type=SessionType.LAB, slot_order=4, slot_title="LAB", instructor="ASST. TA"
         )
 
         # 2. MATH 101.01 with 2-digit hour partition and room replication
@@ -623,3 +623,153 @@ class TestDescAndCatalogParsers:
         desc_link, syl_link = parse_course_description_page(html)
         assert desc_link == "https://bogazici.edu.tr/tr/ders-tanimi"
         assert syl_link == "/scripts/instructor/FIZ101.PDF"
+
+
+class TestMis251AndSessionTypeRegressions:
+    """End-to-end parser regressions for MIS 251 multi-room cells and PS/Lab/Class isolation."""
+
+    @pytest.mark.parametrize(
+        "rooms_cell",
+        [
+            "<span>NH 103</span>|<span>HD 301</span>|<span>HD 301</span>",
+            "NH 103<br>\r\nHD 301<br>\r\nHD 301",
+            "<span>NH 103</span><br>\r\n<span>HD 301</span><br>\r\n<span>HD 301</span>",
+            "<span>NH 103</span>|<br><span>HD 301</span>|<br><span>HD 301</span>",
+        ],
+    )
+    def test_mis251_preserves_exact_rooms_and_ps_session_type(self, rooms_cell: str) -> None:
+        html = f"""
+        <table>
+            <tr class="schtd">
+                <td>MIS 251.01</td><td></td><td>INFORMATION TECHNOLOGY INFRASTRUCTURES</td><td>3</td><td>6</td>
+                <td>BİLGİN METİN</td><td>TThTh</td><td>878</td><td>In Class</td><td></td>
+                <td>{rooms_cell}</td><td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd2">
+                <td></td><td></td><td>P.S.</td><td></td><td></td>
+                <td>TA STAFF</td><td>T</td><td>7</td><td>In Class</td><td></td>
+                <td>BM B4</td><td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="MIS")
+        assert len(courses) == 1
+        slots = courses[0].slots
+        assert [(s.day, s.hour, s.room, s.session_type, s.slot_order) for s in slots] == [
+            ("T", "8", "NH 103", SessionType.CLASS, 0),
+            ("Th", "7", "HD 301", SessionType.CLASS, 1),
+            ("Th", "8", "HD 301", SessionType.CLASS, 2),
+            ("T", "7", "BM B4", SessionType.PS, 3),
+        ]
+
+    def test_same_day_br_crlf_never_overwrites_hd301_with_nh103_x3(self) -> None:
+        html = """
+        <table>
+            <tr class="schtd">
+                <td>MIS 251.01</td><td></td><td>SYSTEMS ANALYSIS</td><td>3</td><td>6</td>
+                <td>PROF</td><td>MMM</td><td>345</td><td>In Class</td><td></td>
+                <td>NH 103<br>\r\nHD 301<br>\r\nHD 301</td><td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="MIS")
+        assert [s.room for s in courses[0].slots] == ["NH 103", "HD 301", "HD 301"]
+
+    def test_leading_nbsp_br_preserves_empty_slot_zero_and_lone_nbsp_stays_empty(self) -> None:
+        html = """
+        <table>
+            <tr class="schtd">
+                <td>MIS 251.01</td><td></td><td>INFORMATION TECHNOLOGY INFRASTRUCTURES</td><td>3</td><td>6</td>
+                <td>BİLGİN METİN</td><td>TThTh</td><td>878</td><td>In Class</td><td></td>
+                <td>&nbsp;<br>\r\nHD 301<br>\r\nHD 301</td><td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd2">
+                <td></td><td></td><td>P.S.</td><td></td><td></td>
+                <td>TA STAFF</td><td>T</td><td>7</td><td>In Class</td><td></td>
+                <td>BM B4</td><td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd">
+                <td>MIS 252.01</td><td></td><td>UNASSIGNED ROOMS</td><td>3</td><td>6</td>
+                <td>PROF</td><td>MWF</td><td>123</td><td>In Class</td><td></td>
+                <td>&nbsp;</td><td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="MIS")
+        assert [(s.day, s.hour, s.room, s.session_type, s.slot_order) for s in courses[0].slots] == [
+            ("T", "8", "", SessionType.CLASS, 0),
+            ("Th", "7", "HD 301", SessionType.CLASS, 1),
+            ("Th", "8", "HD 301", SessionType.CLASS, 2),
+            ("T", "7", "BM B4", SessionType.PS, 3),
+        ]
+        assert [s.room for s in courses[1].slots] == ["", "", ""]
+
+    def test_forward_fill_never_bleeds_across_ps_and_class_even_with_blank_title(self) -> None:
+        # Contiguous T 7 (P.S.) in BM B4 immediately before T 8 (Class) with blank room
+        html = """
+        <table>
+            <tr class="schtd">
+                <td>MIS 251.01</td><td></td><td></td><td>3</td><td>6</td>
+                <td>PROF</td><td>T</td><td>8</td><td>In Class</td><td></td>
+                <td></td><td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd2">
+                <td></td><td></td><td>P.S.</td><td></td><td></td>
+                <td>TA</td><td>T</td><td>7</td><td>In Class</td><td></td>
+                <td>BM B4</td><td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="MIS")
+        class_slot = next(s for s in courses[0].slots if s.session_type == SessionType.CLASS)
+        ps_slot = next(s for s in courses[0].slots if s.session_type == SessionType.PS)
+        assert ps_slot.room == "BM B4"
+        assert class_slot.room == ""
+
+    def test_primary_course_titles_with_ps_or_lab_substrings_remain_class(self) -> None:
+        html = """
+        <table>
+            <tr class="schtd">
+                <td>PSY 101.01</td><td></td><td>PSYCHOLOGY</td><td>3</td><td>5</td>
+                <td>DR. A</td><td>M</td><td>1</td><td>In Class</td><td></td><td>NH 101</td>
+                <td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd">
+                <td>CHEM 105.01</td><td></td><td>GENERAL CHEMISTRY LABORATORY</td><td>2</td><td>4</td>
+                <td>DR. B</td><td>W</td><td>3</td><td>In Class</td><td></td><td>KB 201</td>
+                <td></td><td></td><td></td><td></td>
+            </tr>
+            <tr class="schtd2">
+                <td></td><td></td><td>LAB</td><td></td><td></td>
+                <td>TA C</td><td>W</td><td>4</td><td>In Class</td><td></td><td>KB 202</td>
+                <td></td><td></td><td></td><td></td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, term="2026/2027-1", department_code="MIX")
+        assert courses[0].slots[0].session_type == SessionType.CLASS
+        assert courses[1].slots[0].session_type == SessionType.CLASS
+        assert courses[1].slots[1].session_type == SessionType.LAB
+
+    def test_parse_catalog_descriptions_special_topics_two_digit_codes(self) -> None:
+        html = """
+        <div class="accordion"><a>COURSE DESCRIPTION</a>
+            <div class="accordion-text flex-col">
+                <p><strong>CMPE 150 Introduction to Computing (3+0+2) 3 ECTS 5</strong><br/>
+                Introductory computing concepts.</p>
+                <p><strong>CMPE 48A Special Topics in Computer Engineering (3+0+0) 3 ECTS 6</strong><br/>
+                Advanced seminar on distributed protocols.</p>
+                <p><strong>HIST 49S Special Studies in History (3+0+0) 3 ECTS 5</strong><br/>
+                Archival methodology seminar.</p>
+            </div>
+        </div>
+        """
+        entries = parse_catalog_descriptions(html)
+        by_code = {code: (disp, title, text) for code, disp, title, text in entries}
+        assert set(by_code.keys()) == {"CMPE150", "CMPE48A", "HIST49S"}
+        assert "distributed protocols" not in by_code["CMPE150"][2]
+        assert by_code["CMPE48A"][0] == "CMPE 48A"
+        assert by_code["CMPE48A"][1] == "Special Topics in Computer Engineering"
+        assert "distributed protocols" in by_code["CMPE48A"][2]
+        assert by_code["HIST49S"][0] == "HIST 49S"
+        assert "Archival methodology" in by_code["HIST49S"][2]

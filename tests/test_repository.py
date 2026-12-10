@@ -14,6 +14,7 @@ from boun_scrape.domain.models import (
     QuotaRecord,
     RunStatus,
     ScrapeRunSummary,
+    SessionType,
 )
 from boun_scrape.storage.database import DatabaseManager
 from boun_scrape.storage.repository import CourseRepository
@@ -380,7 +381,7 @@ class TestRepository:
         )
         repo.save_deltas([delta], run_id="run-early")
         with repo.db.connection() as conn:
-            conn.execute("UPDATE course_deltas SET created_at = '2025-01-15 09:00:00' WHERE run_id = 'run-early'")
+            conn.execute("UPDATE course_deltas SET created_at = '2025-01-15T09:00:00.000000Z' WHERE run_id = 'run-early'")
             conn.commit()
 
         delta2 = CourseDeltaEvent(
@@ -394,7 +395,7 @@ class TestRepository:
         )
         repo.save_deltas([delta2], run_id="run-late")
         with repo.db.connection() as conn:
-            conn.execute("UPDATE course_deltas SET created_at = '2025-01-15 15:00:00' WHERE run_id = 'run-late'")
+            conn.execute("UPDATE course_deltas SET created_at = '2025-01-15T15:00:00.000000Z' WHERE run_id = 'run-late'")
             conn.commit()
 
         recent = repo.get_deltas(term="2024/2025-1", after_timestamp="2025-01-15 10:00:00")
@@ -462,7 +463,7 @@ class TestRepository:
             records=[QuotaRecord(department="CMPE", status="Open", quota="30", current="20")],
         )
         with repo.db.connection() as conn:
-            conn.execute("UPDATE quota_snapshots SET captured_at = '2025-01-15 09:00:00'")
+            conn.execute("UPDATE quota_snapshots SET captured_at = '2025-01-15T09:00:00.000000Z'")
             conn.commit()
 
         repo.save_quota_snapshots(
@@ -473,7 +474,7 @@ class TestRepository:
         )
         with repo.db.connection() as conn:
             conn.execute(
-                "UPDATE quota_snapshots SET captured_at = '2025-01-15 15:00:00' WHERE course_code = 'CMPE 250'"
+                "UPDATE quota_snapshots SET captured_at = '2025-01-15T15:00:00.000000Z' WHERE course_code = 'CMPE 250'"
             )
             conn.commit()
 
@@ -758,20 +759,20 @@ class TestRepository:
 
         # Space separated
         norm1 = _normalize_timestamp("2026-08-31 14:00:00")
-        assert norm1 == "2026-08-31T14:00:00+00:00"
+        assert norm1 == "2026-08-31T14:00:00.000000Z"
 
         # Z suffix
         norm2 = _normalize_timestamp("2026-08-31T14:00:00Z")
-        assert norm2 == "2026-08-31T14:00:00+00:00"
+        assert norm2 == "2026-08-31T14:00:00.000000Z"
 
         # Timezone offset (+03:00 -> converts to UTC 11:00:00)
         norm3 = _normalize_timestamp("2026-08-31T14:00:00+03:00")
-        assert norm3 == "2026-08-31T11:00:00+00:00"
+        assert norm3 == "2026-08-31T11:00:00.000000Z"
 
         # Numeric epoch string
         norm4 = _normalize_timestamp("1725112800")
         assert norm4 is not None
-        assert "T" in norm4
+        assert len(norm4) == 27 and norm4.endswith("Z")
 
     def test_deltas_cursor_bounds_and_ordering(self, repo: CourseRepository) -> None:
         events = [
@@ -1155,3 +1156,251 @@ class TestRepository:
         persisted_after_rollback = repo.get_courses_by_term(term)
         assert [c.course_code for c in persisted_after_rollback] == ["CMPE 150"]
         assert repo.get_term_coverage(term).departments[0].status == DepartmentStatus.COMPLETED
+
+    def test_course_slots_session_type_slot_order_roundtrip_and_legacy_migration(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Roundtrip typed MIS 251 slots
+        db_file = tmp_path / "typed_slots.db"
+        db = DatabaseManager(db_file)
+        db.init_db()
+        repo = CourseRepository(db)
+
+        mis = Course(
+            term="2026/2027-1",
+            department="MIS",
+            course_code="MIS 251",
+            section="01",
+            course_name="INFORMATION TECHNOLOGY INFRASTRUCTURES",
+            slots=[
+                CourseSlot(day="T", hour="8", room="NH 103", session_type=SessionType.CLASS, slot_order=0, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="Th", hour="7", room="HD 301", session_type=SessionType.CLASS, slot_order=1, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="Th", hour="8", room="HD 301", session_type=SessionType.CLASS, slot_order=2, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="T", hour="7", room="BM B4", session_type=SessionType.PS, slot_order=3, slot_title="P.S."),
+            ],
+        )
+        repo.save_courses_and_slots("2026/2027-1", [mis])
+        loaded = repo.get_courses_by_term("2026/2027-1")[0]
+        assert [(s.day, s.hour, s.room, s.session_type, s.slot_order) for s in loaded.slots] == [
+            ("T", "8", "NH 103", SessionType.CLASS, 0),
+            ("Th", "7", "HD 301", SessionType.CLASS, 1),
+            ("Th", "8", "HD 301", SessionType.CLASS, 2),
+            ("T", "7", "BM B4", SessionType.PS, 3),
+        ]
+
+        # 2. Legacy DB without session_type/slot_order migrates cleanly without bleeding PS room into blank Class slot
+        legacy_file = tmp_path / "legacy_slots.db"
+        raw_conn = sqlite3.connect(str(legacy_file))
+        try:
+            raw_conn.executescript(
+                """
+                CREATE TABLE courses (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term TEXT NOT NULL,
+                    department TEXT NOT NULL,
+                    course_code TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    course_name TEXT
+                );
+                CREATE TABLE course_slots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                    day TEXT,
+                    hour TEXT,
+                    room TEXT,
+                    slot_title TEXT,
+                    instructor TEXT
+                );
+                INSERT INTO courses (id, term, department, course_code, section, course_name)
+                VALUES
+                    (1, '2025/2026-1', 'MIS', 'MIS 251', '01', 'INFORMATION TECHNOLOGY INFRASTRUCTURES'),
+                    (2, '2025/2026-1', 'CHEM', 'CHEM 105', '01', 'GENERAL CHEMISTRY LABORATORY');
+                INSERT INTO course_slots (course_id, day, hour, room, slot_title, instructor)
+                VALUES
+                    (1, 'T', '7', 'BM B4', 'P.S.', 'TA'),
+                    (1, 'T', '8', '', '', 'PROF'),
+                    (2, 'W', '3', 'KB 201', 'GENERAL CHEMISTRY LABORATORY', 'PROF'),
+                    (2, 'W', '4', 'KB 202', 'LAB', 'TA');
+                """
+            )
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+
+        legacy_db = DatabaseManager(legacy_file)
+        legacy_db.init_db()
+        legacy_repo = CourseRepository(legacy_db)
+        migrated = {c.course_code: c for c in legacy_repo.get_courses_by_term("2025/2026-1")}
+
+        mis_slots = migrated["MIS 251"].slots
+        assert [(s.hour, s.room, s.session_type, s.slot_order) for s in mis_slots] == [
+            ("7", "BM B4", SessionType.PS, 0),
+            ("8", "", SessionType.CLASS, 1),
+        ]
+        chem_slots = migrated["CHEM 105"].slots
+        assert [(s.hour, s.room, s.session_type, s.slot_order) for s in chem_slots] == [
+            ("3", "KB 201", SessionType.CLASS, 0),
+            ("4", "KB 202", SessionType.LAB, 1),
+        ]
+
+    def test_canonical_utc_z_backfill_keyset_seek_and_prune_stale_data(self, tmp_path: Path) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from boun_scrape.domain.models import CourseSyllabus, RunStatus, ScrapeRunSummary
+
+        db_file = tmp_path / "canonical_z.db"
+        db_mgr = DatabaseManager(str(db_file))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+
+        # 1. Legacy non-27-char timestamps are backfilled on init_db()
+        with db_mgr.connection() as conn:
+            conn.execute(
+                "INSERT INTO course_deltas (run_id, term, department, change_type, course_code, section, created_at) "
+                "VALUES ('r1', '2026/2027-1', 'CMPE', 'ADDED', 'CMPE 150', '01', '2026-08-31 12:00:00')"
+            )
+            conn.execute(
+                "INSERT INTO course_deltas (run_id, term, department, change_type, course_code, section, created_at) "
+                "VALUES ('r1', '2026/2027-1', 'CMPE', 'ADDED', 'CMPE 151', '01', '2026-08-31T15:00:00+03:00')"
+            )
+            conn.execute(
+                "INSERT INTO quota_snapshots (term, course_code, section, quota_department, status, quota, current, captured_at) "
+                "VALUES ('2026/2027-1', 'CMPE 150', '01', 'ALL', 'Open', '50', '10', '2026-08-31T12:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO quota_snapshots (term, course_code, section, quota_department, status, quota, current, captured_at) "
+                "VALUES ('2026/2027-1', 'CMPE 151', '01', 'ALL', 'Open', '50', '20', '2026-08-31T12:00:00.123Z')"
+            )
+            conn.commit()
+
+        db_mgr.init_db()
+
+        with db_mgr.connection() as conn:
+            delta_rows = conn.execute("SELECT id, created_at FROM course_deltas ORDER BY id ASC").fetchall()
+            snap_rows = conn.execute("SELECT id, captured_at FROM quota_snapshots ORDER BY id ASC").fetchall()
+            assert [r["created_at"] for r in delta_rows] == [
+                "2026-08-31T12:00:00.000000Z",
+                "2026-08-31T12:00:00.000000Z",
+            ]
+            assert [r["captured_at"] for r in snap_rows] == [
+                "2026-08-31T12:00:00.000000Z",
+                "2026-08-31T12:00:00.123000Z",
+            ]
+            indexes = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+            assert {
+                "idx_course_deltas_created_at_id",
+                "idx_course_deltas_term_created_id",
+                "idx_quota_snapshots_captured_at_id",
+                "idx_quota_snapshots_term_captured_id",
+            }.issubset(indexes)
+            plan_deltas = conn.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM course_deltas WHERE term = ? AND (created_at, id) > (?, ?) "
+                "ORDER BY created_at ASC, id ASC LIMIT 10",
+                ("2026/2027-1", "2026-08-31T12:00:00.000000Z", delta_rows[0]["id"]),
+            ).fetchall()
+            assert any(
+                "SEARCH course_deltas USING INDEX" in str(tuple(r))
+                and "(created_at,rowid)>(?,?)" in str(tuple(r))
+                for r in plan_deltas
+            )
+
+        # 2. Row-value keyset seeking tie-breaks identical timestamps via id
+        page2_deltas = repo.get_deltas(
+            term="2026/2027-1",
+            after_timestamp="2026-08-31T12:00:00.000000Z",
+            after_id=delta_rows[0]["id"],
+            order="asc",
+        )
+        assert [d.course_code for d in page2_deltas] == ["CMPE 151"]
+
+        page2_snaps = repo.get_quota_snapshots(
+            term="2026/2027-1",
+            after_timestamp="2026-08-31T12:00:00Z",
+            after_id=snap_rows[0]["id"],
+            order="asc",
+        )
+        assert [s.course_code for s in page2_snaps] == ["CMPE 151"]
+
+        # 3. prune_stale_data cleans old deltas, old non-running runs, old snapshots, and orphan syllabi
+        now_utc = datetime.now(timezone.utc)
+        old_iso = (now_utc - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        fresh_iso = (now_utc - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        repo.save_courses_and_slots(
+            "2026/2027-1",
+            [
+                Course(
+                    term="2026/2027-1",
+                    department="CMPE",
+                    course_code="CMPE 150",
+                    section="01",
+                    course_name="Intro",
+                    syllabus_url="https://example.edu/active.pdf",
+                )
+            ],
+        )
+        repo.save_syllabi(
+            [
+                CourseSyllabus(syllabus_url="https://example.edu/active.pdf", extracted_text="active"),
+                CourseSyllabus(syllabus_url="https://example.edu/orphan.pdf", extracted_text="orphan"),
+            ]
+        )
+        repo.save_deltas(
+            [
+                CourseDeltaEvent(
+                    change_type=ChangeType.ADDED,
+                    term="2026/2027-1",
+                    department="CMPE",
+                    course_code="CMPE 999",
+                    section="01",
+                    timestamp=old_iso,
+                ),
+                CourseDeltaEvent(
+                    change_type=ChangeType.ADDED,
+                    term="2026/2027-1",
+                    department="CMPE",
+                    course_code="CMPE 888",
+                    section="01",
+                    timestamp=fresh_iso,
+                ),
+            ],
+            run_id="r-prune",
+        )
+        repo.save_scrape_run(
+            ScrapeRunSummary(
+                run_id="run-old-done",
+                term="2026/2027-1",
+                started_at=old_iso,
+                completed_at=old_iso,
+                status=RunStatus.COMPLETED,
+            )
+        )
+        repo.save_scrape_run(
+            ScrapeRunSummary(
+                run_id="run-old-running",
+                term="2026/2027-1",
+                started_at=old_iso,
+                status=RunStatus.RUNNING,
+            )
+        )
+        repo.save_scrape_run(
+            ScrapeRunSummary(
+                run_id="run-recent-done",
+                term="2026/2027-1",
+                started_at=fresh_iso,
+                completed_at=fresh_iso,
+                status=RunStatus.COMPLETED,
+            )
+        )
+
+        pruned = repo.prune_stale_data(quota_days=30, delta_days=90, run_days=90, prune_orphan_syllabi=True)
+        assert pruned["course_deltas"] == 3  # 2 backfilled 2026-08-31 + 1 old_iso
+        assert pruned["scrape_runs"] == 1
+        assert pruned["orphan_syllabi"] == 1
+        assert repo.get_syllabus_by_url("https://example.edu/active.pdf") is not None
+        assert repo.get_syllabus_by_url("https://example.edu/orphan.pdf") is None
+        remaining_runs = {r.run_id for r in repo.get_scrape_runs(limit=10)}
+        assert remaining_runs == {"run-old-running", "run-recent-done"}

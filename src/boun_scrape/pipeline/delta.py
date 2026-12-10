@@ -72,8 +72,14 @@ def _diff_modified_course(
             )
         )
 
-    prev_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in prev_dict["slots"]]
-    curr_schedule_slots = [(s["day"], s["hour"], s["slot_title"]) for s in curr_dict["slots"]]
+    prev_schedule_slots = [
+        (s["day"], s["hour"], s["session_type"], s["slot_title"])
+        for s in prev_dict["slots"]
+    ]
+    curr_schedule_slots = [
+        (s["day"], s["hour"], s["session_type"], s["slot_title"])
+        for s in curr_dict["slots"]
+    ]
     if prev_schedule_slots != curr_schedule_slots:
         events.append(
             CourseDeltaEvent(

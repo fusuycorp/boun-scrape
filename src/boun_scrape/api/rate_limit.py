@@ -8,12 +8,56 @@ Limiter instances are scoped per FastAPI app (stored on `app.state`, created in
 per test) don't leak rate-limit state into each other.
 """
 
+import ipaddress
+import os
 import time
 from collections import deque
+from functools import lru_cache
 
 from fastapi import HTTPException, Request, status
 
+_DEFAULT_TRUSTED_PROXIES = (
+    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,"
+    "192.168.0.0/16,fc00::/7,localhost,testclient"
+)
 TRUSTED_PROXIES = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+@lru_cache(maxsize=16)
+def _parse_trusted_proxies(
+    raw: str,
+) -> tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...], frozenset[str]]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    literals: set[str] = set()
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            literals.add(item.lower())
+    return tuple(networks), frozenset(literals)
+
+
+def _get_trusted_proxies() -> tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...], frozenset[str]]:
+    raw = os.getenv("BOUN_TRUSTED_PROXIES") or os.getenv("TRUSTED_PROXIES") or _DEFAULT_TRUSTED_PROXIES
+    return _parse_trusted_proxies(raw)
+
+
+def _is_trusted_proxy(
+    host: str,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    literals: frozenset[str],
+) -> bool:
+    cleaned = host.strip().strip("[]").split("%", 1)[0]
+    if cleaned.lower() in literals:
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
 
 
 class RateLimiter:
@@ -69,7 +113,8 @@ def _get_client_ip(request: Request) -> str:
         return "unknown"
 
     peer_host = request.client.host
-    if peer_host not in TRUSTED_PROXIES:
+    networks, literals = _get_trusted_proxies()
+    if not _is_trusted_proxy(peer_host, networks, literals):
         return peer_host
 
     forwarded = request.headers.get("x-forwarded-for")
@@ -78,8 +123,13 @@ def _get_client_ip(request: Request) -> str:
         ips = [ip.strip() for ip in forwarded.split(",") if ip.strip()]
         # Walk right-to-left: discard trusted reverse proxies from the end of the chain
         for ip in reversed(ips):
-            if ip not in TRUSTED_PROXIES:
+            if not _is_trusted_proxy(ip, networks, literals):
                 return ip
+        return peer_host
+
+    real_ip = request.headers.get("x-real-ip", "").strip()
+    if real_ip:
+        return real_ip
 
     return peer_host
 

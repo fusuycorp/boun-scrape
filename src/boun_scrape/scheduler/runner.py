@@ -1,6 +1,7 @@
 """Background scheduler for periodic scraping, delta tracking, and downstream distribution."""
 
 import asyncio
+import contextvars
 import logging
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,10 @@ from boun_scrape.storage.database import DatabaseManager
 from boun_scrape.storage.repository import CourseRepository
 
 logger = logging.getLogger(__name__)
+
+_ALL_TERMS_CYCLE_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_all_terms_cycle_scope", default=False
+)
 
 
 def _parse_utc_timestamp(raw: str | None) -> datetime | None:
@@ -140,12 +145,38 @@ class ScrapeScheduler:
         self._wake_event: asyncio.Event = asyncio.Event()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._cycle_lock = asyncio.Lock()
+        self._all_terms_lock = asyncio.Lock()
         self._last_run_summary: ScrapeRunSummary | None = None
         self._last_run_time: datetime | None = None
         self._next_run_time: datetime | None = None
         self._run_count: int = 0
         self._current_progress: dict[str, Any] | None = None
+        self._last_cookies_stat: tuple[int, int] | None = self._get_cookies_stat()
         self._hydrate_last_run_from_repo()
+
+    def _get_cookies_stat(self) -> tuple[int, int] | None:
+        """Return (st_mtime_ns, st_size) for client's cookies_path if it is a regular file."""
+        cookies_path = getattr(self.client, "cookies_path", None)
+        if not isinstance(cookies_path, (str, Path)) or not cookies_path:
+            return None
+        path = Path(cookies_path)
+        try:
+            if path.is_file():
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        return None
+
+    def _maybe_reload_cookies(self) -> None:
+        """Reload client cookies from disk when cookies_path changed since last check."""
+        current_stat = self._get_cookies_stat()
+        if current_stat != self._last_cookies_stat:
+            reload_fn = getattr(self.client, "reload_cookies", None)
+            if callable(reload_fn):
+                reload_fn()
+                logger.info("Reloaded session cookies after cookies_path change on disk")
+            self._last_cookies_stat = self._get_cookies_stat()
 
     def _apply_persisted_run(self, latest: ScrapeRunSummary | None) -> bool:
         """Advance in-memory last-run telemetry when a persisted run is newer."""
@@ -183,6 +214,7 @@ class ScrapeScheduler:
             self._pending_launch
             or self._cycle_state == SchedulerCycleState.SCRAPING
             or self._cycle_lock.locked()
+            or self._all_terms_lock.locked()
         )
 
     def get_status(self) -> dict[str, Any]:
@@ -293,7 +325,7 @@ class ScrapeScheduler:
             prev_count = prev_counts.get(dept_code, 0)
             new_count = new_counts.get(dept_code, 0)
             is_collapsed = (
-                (prev_count > 5 and new_count == 0)
+                (prev_count >= 1 and new_count == 0)
                 or (prev_count >= 15 and new_count <= max(1, int(prev_count * 0.2)))
             )
             if is_collapsed:
@@ -522,20 +554,26 @@ class ScrapeScheduler:
             if quota_rows:
                 await asyncio.to_thread(self.repository.save_quota_snapshots_bulk, quota_rows)
             logger.info("Scrape %s: captured %d quota rows", run_id, len(quota_rows))
-            if self.settings and getattr(self.settings, "quota_retention_days", 0) > 0:
-                pruned = await asyncio.to_thread(
-                    self.repository.prune_quota_snapshots,
-                    self.settings.quota_retention_days,
-                )
-                if pruned > 0:
-                    logger.info(
-                        "Scrape %s: pruned %d expired quota snapshots (retention=%d days)",
-                        run_id,
-                        pruned,
-                        self.settings.quota_retention_days,
-                    )
         except Exception:
             logger.exception("Scrape %s: quota capture failed (continuing, run not affected)", run_id)
+
+    async def _prune_stale_data_safe(self, run_id: str) -> None:
+        """Prune expired snapshots, deltas, scrape runs, and orphan syllabi safely."""
+        try:
+            quota_days = getattr(self.settings, "quota_retention_days", 30)
+            delta_days = getattr(self.settings, "delta_retention_days", 90)
+            run_days = getattr(self.settings, "run_retention_days", 90)
+            counts = await asyncio.to_thread(
+                self.repository.prune_stale_data,
+                quota_days=quota_days,
+                delta_days=delta_days,
+                run_days=run_days,
+                prune_orphan_syllabi=True,
+            )
+            if isinstance(counts, dict) and any(v > 0 for v in counts.values()):
+                logger.info("Scrape %s: pruned stale data %s", run_id, counts)
+        except Exception:
+            logger.exception("Scrape %s: stale data pruning failed (continuing, run not affected)", run_id)
 
     def _term_exports_exist(self, term: str) -> bool:
         """Check whether all standard static artifact files already exist for a term."""
@@ -643,6 +681,15 @@ class ScrapeScheduler:
         except Exception:
             logger.exception("Scrape %s: webhook dispatch failed (continuing, run not affected)", run_id)
 
+    async def _save_terminal_run_safe(
+        self, summary: ScrapeRunSummary, run_id: str, label: str
+    ) -> None:
+        """Persist terminal run status without masking the original error."""
+        try:
+            await asyncio.to_thread(self.repository.save_scrape_run, summary)
+        except Exception:
+            logger.exception("Scrape %s: failed to save %s run state", run_id, label)
+
     async def execute_scrape_cycle(
         self,
         term: str | None = None,
@@ -672,11 +719,12 @@ class ScrapeScheduler:
         Returns:
             ScrapeRunSummary entity containing run metrics.
         """
-        if self._cycle_lock.locked():
+        if self._cycle_lock.locked() or (
+            self._all_terms_lock.locked() and not _ALL_TERMS_CYCLE_SCOPE.get()
+        ):
             raise ScrapeAlreadyRunningError("A scrape cycle is already in progress.")
 
         async with self._cycle_lock:
-            self._cycle_state = SchedulerCycleState.SCRAPING
             now_utc = datetime.now(timezone.utc)
             run_id = f"run_{int(now_utc.timestamp())}_{uuid.uuid4().hex[:6]}"
             started_at = now_utc.isoformat()
@@ -687,9 +735,12 @@ class ScrapeScheduler:
                 status=RunStatus.RUNNING,
                 started_at=started_at,
             )
-            await asyncio.to_thread(self.repository.save_scrape_run, summary)
 
             try:
+                self._cycle_state = SchedulerCycleState.SCRAPING
+                self._maybe_reload_cookies()
+                await asyncio.to_thread(self.repository.save_scrape_run, summary)
+
                 # 1. Target term resolution
                 target_term, prefetched_vs = await self._resolve_target_term(term)
                 summary.term = target_term
@@ -771,6 +822,9 @@ class ScrapeScheduler:
                     has_enrichment_updates=bool(result.updated_syllabi or result.catalog_descriptions),
                 )
 
+                # 7. Periodic stale data pruning
+                await self._prune_stale_data_safe(run_id)
+
                 logger.info(
                     "Scrape %s: completed (%s) — %d courses, %d slots, %d changes",
                     run_id, summary.status.value, len(result.courses), total_slots, len(deltas),
@@ -785,27 +839,43 @@ class ScrapeScheduler:
                 summary.status = RunStatus.CANCELLED
                 summary.completed_at = datetime.now(timezone.utc).isoformat()
                 summary.error_message = "Scrape cycle was cancelled"
-                try:
-                    await asyncio.to_thread(self.repository.save_scrape_run, summary)
-                except Exception:
-                    logger.exception("Scrape %s: failed to save cancelled run state", run_id)
-                self._current_progress = None
+                await self._save_terminal_run_safe(summary, run_id, "cancelled")
                 self._last_run_summary = summary
                 self._last_run_time = datetime.now(timezone.utc)
                 raise
 
             except Exception as exc:
                 logger.exception("Scrape %s: failed with error: %s", run_id, exc)
-                self._current_progress = None
                 summary.status = RunStatus.FAILED
                 summary.completed_at = datetime.now(timezone.utc).isoformat()
                 summary.error_message = str(exc)
-                await asyncio.to_thread(self.repository.save_scrape_run, summary)
+                await self._save_terminal_run_safe(summary, run_id, "failed")
                 self._last_run_summary = summary
                 self._last_run_time = datetime.now(timezone.utc)
                 raise
             finally:
+                self._current_progress = None
                 self._cycle_state = SchedulerCycleState.IDLE
+
+    async def _resolve_all_terms_list(self) -> list[str]:
+        """Discover portal terms or fall back to cached DB terms."""
+        try:
+            terms = await discover_terms(self.client)
+        except Exception as exc:
+            logger.warning(
+                "discover_terms failed in all-terms cycle: %s. Falling back to cached terms.",
+                exc,
+            )
+            terms = []
+        if terms:
+            return terms
+        terms = await asyncio.to_thread(self.repository.get_terms)
+        if not terms:
+            raise ScrapeSchedulerError(
+                "No academic terms discovered from portal or cached in database."
+            )
+        logger.info("Using %d cached terms for all-terms cycle: %s", len(terms), terms)
+        return terms
 
     async def execute_all_terms_cycle(
         self,
@@ -826,70 +896,60 @@ class ScrapeScheduler:
         skipped from the returned list but is still recorded in the scrape_runs
         table with status FAILED by execute_scrape_cycle itself.
         """
-        try:
-            terms = await discover_terms(self.client)
-        except Exception as exc:
-            logger.warning(
-                "discover_terms failed in all-terms cycle: %s. Falling back to cached terms.",
-                exc,
-            )
-            terms = []
+        if (
+            self._all_terms_lock.locked()
+            or self._cycle_lock.locked()
+            or self._cycle_state == SchedulerCycleState.SCRAPING
+        ):
+            raise ScrapeAlreadyRunningError("A scrape cycle is already in progress.")
 
-        if not terms:
-            terms = await asyncio.to_thread(self.repository.get_terms)
-            if not terms:
-                raise ScrapeSchedulerError(
-                    "No academic terms discovered from portal or cached in database."
-                )
-            logger.info("Using %d cached terms for all-terms cycle: %s", len(terms), terms)
-
-        logger.info(
-            "Starting all-terms scrape cycle: %d terms discovered: %s (failed_only=%s, skip_already_scraped=%s)",
-            len(terms), terms, failed_only, skip_already_scraped,
-        )
-        summaries: list[ScrapeRunSummary] = []
-        catalog_crawled = False
-        for t in terms:
+        async with self._all_terms_lock:
+            scope_token = _ALL_TERMS_CYCLE_SCOPE.set(True)
             try:
-                if failed_only:
-                    failed_depts = await asyncio.to_thread(self.repository.get_failed_department_codes, t)
-                    if not failed_depts:
-                        logger.info(
-                            "All-terms cycle (failed only): term %s has no failed departments, skipping", t
-                        )
-                        continue
-                    summary = await self.execute_scrape_cycle(
-                        term=t,
-                        export=export,
-                        dispatch_webhooks=dispatch_webhooks,
-                        capture_quota=capture_quota,
-                        target_departments=failed_depts,
-                        failed_only=True,
-                        crawl_catalog=not catalog_crawled,
-                    )
-                else:
-                    summary = await self.execute_scrape_cycle(
-                        term=t,
-                        export=export,
-                        dispatch_webhooks=dispatch_webhooks,
-                        capture_quota=capture_quota,
-                        target_departments=target_departments,
-                        skip_already_scraped=skip_already_scraped,
-                        crawl_catalog=not catalog_crawled,
-                    )
-                catalog_crawled = True
-                summaries.append(summary)
-            except Exception:
-                logger.exception(
-                    "All-terms cycle: term %s failed, continuing with remaining terms", t
+                terms = await self._resolve_all_terms_list()
+                logger.info(
+                    "Starting all-terms scrape cycle: %d terms discovered: %s (failed_only=%s, skip_already_scraped=%s)",
+                    len(terms), terms, failed_only, skip_already_scraped,
                 )
+                summaries: list[ScrapeRunSummary] = []
+                catalog_crawled = False
+                for t in terms:
+                    try:
+                        effective_depts = target_departments
+                        if failed_only:
+                            effective_depts = await asyncio.to_thread(
+                                self.repository.get_failed_department_codes, t
+                            )
+                            if not effective_depts:
+                                logger.info(
+                                    "All-terms cycle (failed only): term %s has no failed departments, skipping", t
+                                )
+                                continue
+                        summary = await self.execute_scrape_cycle(
+                            term=t,
+                            export=export,
+                            dispatch_webhooks=dispatch_webhooks,
+                            capture_quota=capture_quota,
+                            target_departments=effective_depts,
+                            skip_already_scraped=False if failed_only else skip_already_scraped,
+                            failed_only=failed_only,
+                            crawl_catalog=not catalog_crawled,
+                        )
+                        catalog_crawled = True
+                        summaries.append(summary)
+                    except Exception:
+                        logger.exception(
+                            "All-terms cycle: term %s failed, continuing with remaining terms", t
+                        )
 
-        logger.info(
-            "All-terms scrape cycle complete: %d/%d terms succeeded",
-            len(summaries),
-            len(terms),
-        )
-        return summaries
+                logger.info(
+                    "All-terms scrape cycle complete: %d/%d terms succeeded",
+                    len(summaries),
+                    len(terms),
+                )
+                return summaries
+            finally:
+                _ALL_TERMS_CYCLE_SCOPE.reset(scope_token)
 
     def _compute_next_delay(self) -> float:
         """Compute sleep seconds until the next execution timestamp."""
@@ -952,8 +1012,16 @@ class ScrapeScheduler:
                 if self._daemon_state != SchedulerDaemonState.RUNNING:
                     break
 
+                if self.is_scraping:
+                    logger.info("Scheduled scrape cycle skipped: another cycle is already active")
+                    await self._sleep_until_wake(min(30.0, max(1.0, float(self.interval_seconds))))
+                    continue
+
                 try:
-                    await self.execute_scrape_cycle(respect_freshness_ttl=True)
+                    await self.execute_scrape_cycle(
+                        capture_quota=self.settings.scraper_capture_quota,
+                        respect_freshness_ttl=True,
+                    )
                 except ScrapeAlreadyRunningError:
                     logger.info("Scheduled scrape cycle skipped: another cycle is already active")
                     # Back off briefly so an overdue tick colliding with a manual run cannot spin-loop

@@ -28,7 +28,10 @@ from boun_scrape.scraper.parser import (
 )
 from boun_scrape.scraper.quota import QuotaService, format_course_key
 from boun_scrape.scraper.slot_tokenizer import (
+    bind_rooms,
     build_slots,
+    classify_session_type,
+    extract_room_tokens,
     parse_days,
     parse_hours,
     parse_rooms,
@@ -40,9 +43,12 @@ __all__ = [
     "BounScraperClient",
     "RecaptchaBlockedError",
     "SessionExpiredError",
+    "bind_rooms",
     "build_slots",
+    "classify_session_type",
     "decode_windows_1254",
     "discover_terms",
+    "extract_room_tokens",
     "extract_viewstate_and_semesters",
     "fetch_department_schedule",
     "fetch_departments",

@@ -4,11 +4,6 @@
 
 const etagCache = new Map();
 
-const getAuthHeader = () => {
-  const token = localStorage.getItem('token');
-  return token ? { Authorization: `Bearer ${token}` } : {};
-};
-
 export async function apiRequest(endpoint, options = {}) {
   const { method = 'GET', body = null, headers = {}, params = null, signal = null } = options;
 
@@ -29,7 +24,6 @@ export async function apiRequest(endpoint, options = {}) {
 
   const isGet = method.toUpperCase() === 'GET';
   const reqHeaders = {
-    ...getAuthHeader(),
     ...headers,
   };
 
@@ -50,11 +44,11 @@ export async function apiRequest(endpoint, options = {}) {
     method,
     headers: reqHeaders,
     body: reqBody,
+    credentials: 'same-origin',
     signal,
   });
 
   if (response.status === 401) {
-    localStorage.removeItem('token');
     window.dispatchEvent(new CustomEvent('auth:unauthorized'));
     throw new Error('Session expired. Please log in again.');
   }
@@ -112,6 +106,7 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
+      credentials: 'same-origin',
     }).then(async (res) => {
       if (!res.ok) {
         if (res.status === 502 || res.status === 503 || res.status === 504) {
@@ -126,6 +121,7 @@ export const api = {
       return res.json();
     });
   },
+  logout: () => apiRequest('/auth/logout', { method: 'POST' }),
   getMe: () => apiRequest('/auth/me'),
 
   // Stats & Lookups

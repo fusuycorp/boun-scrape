@@ -7,12 +7,11 @@ WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 # Copy project manifest files
-COPY pyproject.toml README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-# Create virtualenv and install dependencies and package
-RUN uv venv /app/.venv && \
-    uv pip install --no-cache -e .
+# Create virtualenv and install locked dependencies and package
+RUN uv sync --frozen --no-dev --no-cache
 
 # Stage 2: Minimal production runtime image
 FROM python:3.12-slim AS runner

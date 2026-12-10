@@ -1181,4 +1181,76 @@ class TestApiEndpoints:
             assert (await client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")).status_code == 200
             assert (await client.get(f"/api/v1/courses/{cmpe150.id}/syllabus")).status_code == 429
 
+    @pytest.mark.asyncio
+    async def test_download_export_json_skips_raw_blobs_and_extra_files(
+        self,
+        test_settings: Settings,
+        seeded_repo: CourseRepository,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """P1-16: JSON/CSV export uses export_single_term and never loads raw syllabus BLOBs or writes extra formats."""
+        calls: list[bool] = []
+        orig_get_syllabi = seeded_repo.get_syllabi_by_urls
+
+        def spy_get_syllabi(urls, *, include_raw_bytes=False):
+            calls.append(include_raw_bytes)
+            return orig_get_syllabi(urls, include_raw_bytes=include_raw_bytes)
+
+        monkeypatch.setattr(seeded_repo, "get_syllabi_by_urls", spy_get_syllabi)
+
+        app = create_app(settings=test_settings)
+        app.dependency_overrides[get_settings_dep] = lambda: test_settings
+        app.dependency_overrides[get_course_repo_dep] = lambda: seeded_repo
+        app.dependency_overrides[get_current_user] = lambda: "admin"
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.get("/api/v1/feeds/exports/2024_2025-1/json")
+            assert res.status_code == 200
+            assert len(res.json()) == 3
+
+        assert calls == []
+        export_files = {p.name for p in Path(test_settings.export_dir).iterdir()}
+        assert export_files == {"courses_2024_2025-1.json"}
+
+    @pytest.mark.asyncio
+    async def test_schedule_empty_cron_clears_while_null_preserves(
+        self,
+        test_settings: Settings,
+        seeded_repo: CourseRepository,
+        mock_scraper_client: BounScraperClient,
+    ) -> None:
+        """P2: cron_expression='' clears cron to None, while cron_expression=None keeps partial-update semantics."""
+        real_scheduler = ScrapeScheduler(
+            client=mock_scraper_client,
+            repository=seeded_repo,
+            settings=test_settings,
+            interval_seconds=3600,
+            cron_expression="0 */4 * * *",
+        )
+        app = create_app(settings=test_settings)
+        app.dependency_overrides[get_settings_dep] = lambda: test_settings
+        app.dependency_overrides[get_scrape_scheduler_dep] = lambda: real_scheduler
+        app.dependency_overrides[get_current_user] = lambda: "admin"
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # Partial update with cron_expression=None preserves existing cron
+            res_null = await client.post(
+                "/api/v1/scraper/schedule",
+                json={"interval_seconds": 1800, "cron_expression": None},
+            )
+            assert res_null.status_code == 200
+            assert res_null.json()["cron_expression"] == "0 */4 * * *"
+            assert real_scheduler.cron_expression == "0 */4 * * *"
+
+            # Explicit empty string clears cron_expression to None
+            res_clear = await client.post(
+                "/api/v1/scraper/schedule",
+                json={"interval_seconds": 1800, "cron_expression": ""},
+            )
+            assert res_clear.status_code == 200
+            assert res_clear.json()["cron_expression"] is None
+            assert real_scheduler.cron_expression is None
+
 

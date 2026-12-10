@@ -530,3 +530,33 @@ class TestAdversarialResilienceAndQuarantine:
         await scheduler._persist_cycle_data(past_term, result, deltas, "test-run-3")
         current_db_courses = repo.get_courses_by_term(past_term)
         assert len(current_db_courses) == 2
+
+    @pytest.mark.asyncio
+    async def test_small_department_collapse_to_zero_is_quarantined(self, tmp_path: Path) -> None:
+        db_mgr = DatabaseManager(str(tmp_path / "small_quarantine.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        term = "2026/2027-1"
+
+        repo.save_departments(term, [Department(code="HUM", name="Humanities")])
+        existing = [
+            Course(term=term, department="HUM", course_code=f"HUM 10{i}", section="01", course_name=f"Hum {i}")
+            for i in range(1, 4)  # prev_count == 3 (<= 5)
+        ]
+        repo.save_courses_and_slots(term, existing)
+
+        scheduler = ScrapeScheduler(repository=repo, export_dir=tmp_path / "exports")
+        mock_pipeline_result = TermScrapeResult(
+            courses=[],
+            departments=[Department(code="HUM", name="Humanities")],
+            succeeded_departments=["HUM"],
+            failed_departments=[],
+        )
+
+        with patch("boun_scrape.scheduler.runner.scrape_term_pipeline", new=AsyncMock(return_value=mock_pipeline_result)):
+            result, deltas = await scheduler._scrape_and_compute_deltas(term, None, False, "test-run-small", crawl_catalog=False)
+
+        assert "HUM" in result.quarantined_departments
+        assert "HUM" in result.failed_departments
+        assert "HUM" not in result.succeeded_departments
+        assert [d for d in deltas if d.change_type == ChangeType.REMOVED] == []

@@ -263,13 +263,11 @@ class BounScraperClient:
         return self._client.cookies
 
     def reload_cookies(self) -> dict[str, str]:
-        """Re-read cookies from cookies_path and update the client cookie jar."""
+        """Re-read cookies from cookies_path and replace the client cookie jar."""
         cookies = parse_cookie_file(self.cookies_path) if self.cookies_path else {}
+        self._client.cookies.clear()
         if cookies:
             self._client.cookies.update(cookies)
-        else:
-            # No cookies parsed (empty/truncated file) — clear stale jar so caller fails fast
-            self._client.cookies.clear()
         return cookies
     @property
     def recaptcha_token(self) -> str:

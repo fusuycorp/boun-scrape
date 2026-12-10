@@ -24,35 +24,13 @@ from boun_scrape.domain.models import (
     QuotaSnapshot,
     RunStatus,
     ScrapeRunSummary,
+    SessionType,
     compute_course_hash,
 )
-from boun_scrape.storage.database import DatabaseManager
+from boun_scrape.storage.database import DatabaseManager, format_utc_z, normalize_utc_timestamp
 
 
-def _normalize_timestamp(ts: str | None) -> str | None:
-    """Normalize timestamp string/epoch to canonical ISO-8601 UTC string for SQLite comparison."""
-    if ts is None:
-        return None
-    raw = ts.strip()
-    if not raw:
-        return None
-    try:
-        if raw.replace(".", "", 1).isdigit() and not ("-" in raw or ":" in raw):
-            dt = datetime.fromtimestamp(float(raw), tz=timezone.utc)
-            return dt.isoformat()
-
-        norm = raw[:-1] + "+00:00" if (raw.endswith("Z") or raw.endswith("z")) else raw
-        if " " in norm and "T" not in norm:
-            norm = norm.replace(" ", "T", 1)
-
-        dt = datetime.fromisoformat(norm)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            dt = dt.astimezone(timezone.utc)
-        return dt.isoformat()
-    except (ValueError, TypeError, OverflowError):
-        return raw
+_normalize_timestamp = normalize_utc_timestamp
 
 
 def _row_to_course(row: sqlite3.Row, slots: list[CourseSlot]) -> Course:
@@ -85,12 +63,21 @@ def _row_to_course(row: sqlite3.Row, slots: list[CourseSlot]) -> Course:
 
 def _row_to_slot(row: sqlite3.Row) -> CourseSlot:
     """Map a course_slots database row to a CourseSlot domain entity."""
+    keys = set(row.keys())
+    raw_st = (row["session_type"] or "class") if "session_type" in keys else "class"
+    try:
+        session_type = SessionType(str(raw_st).strip().lower())
+    except ValueError:
+        session_type = SessionType.CLASS
+    slot_order = int(row["slot_order"] or 0) if "slot_order" in keys else 0
     return CourseSlot(
         id=row["id"],
         course_id=row["course_id"],
         day=row["day"] or "",
         hour=row["hour"] or "",
         room=row["room"] or "",
+        session_type=session_type,
+        slot_order=slot_order,
         slot_title=row["slot_title"],
         instructor=row["instructor"],
     )
@@ -107,7 +94,10 @@ def _merge_duplicate_courses(courses: list[Course]) -> list[Course]:
             merged.append(course)
             continue
         existing = seen[key]
-        existing.slots.extend(course.slots)
+        offset = len(existing.slots)
+        for idx, slot in enumerate(course.slots):
+            slot.slot_order = offset + idx
+            existing.slots.append(slot)
         if not course.instructor:
             continue
         existing_list = [s.strip() for s in (existing.instructor or "").split(",") if s.strip()]
@@ -288,11 +278,20 @@ class CourseRepository:
         if course.slots:
             conn.executemany(
                 """
-                INSERT INTO course_slots (course_id, day, hour, room, slot_title, instructor)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO course_slots (course_id, day, hour, room, session_type, slot_order, slot_title, instructor)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
-                    (course_id, s.day, s.hour, s.room, s.slot_title, s.instructor)
+                    (
+                        course_id,
+                        s.day,
+                        s.hour,
+                        s.room,
+                        s.session_type.value if isinstance(s.session_type, SessionType) else str(s.session_type),
+                        int(s.slot_order),
+                        s.slot_title,
+                        s.instructor,
+                    )
                     for s in course.slots
                 ],
             )
@@ -440,7 +439,7 @@ class CourseRepository:
                     SELECT *
                     FROM course_slots
                     WHERE course_id IN ({placeholders})
-                    ORDER BY course_id, id ASC
+                    ORDER BY course_id, slot_order ASC, id ASC
                 """
                 slot_rows = conn.execute(slots_query, course_ids).fetchall()
                 for slot_row in slot_rows:
@@ -472,7 +471,7 @@ class CourseRepository:
                 SELECT s.* FROM course_slots s
                 JOIN courses c ON s.course_id = c.id
                 WHERE c.term = ?
-                ORDER BY s.course_id, s.id ASC
+                ORDER BY s.course_id, s.slot_order ASC, s.id ASC
             """
             slot_rows = conn.execute(slots_query, (term,)).fetchall()
             for slot_row in slot_rows:
@@ -495,7 +494,7 @@ class CourseRepository:
                 return None
 
             slot_rows = conn.execute(
-                "SELECT * FROM course_slots WHERE course_id = ? ORDER BY id ASC",
+                "SELECT * FROM course_slots WHERE course_id = ? ORDER BY slot_order ASC, id ASC",
                 (course_id,),
             ).fetchall()
             slots = [_row_to_slot(s) for s in slot_rows]
@@ -695,7 +694,7 @@ class CourseRepository:
                     diff_fields,
                     json.dumps(d.old_value) if d.old_value else None,
                     json.dumps(d.new_value) if d.new_value else None,
-                    d.timestamp,
+                    _normalize_timestamp(d.timestamp) or format_utc_z(),
                 )
             )
         conn.executemany(
@@ -743,18 +742,16 @@ class CourseRepository:
         until_norm = _normalize_timestamp(until)
         if after_norm:
             if after_id is not None:
-                conditions.append(
-                    "(replace(created_at, ' ', 'T') > ? OR (replace(created_at, ' ', 'T') = ? AND id > ?))"
-                )
-                params.extend([after_norm, after_norm, after_id])
+                conditions.append("(created_at, id) > (?, ?)")
+                params.extend([after_norm, after_id])
             else:
-                conditions.append("replace(created_at, ' ', 'T') > ?")
+                conditions.append("created_at > ?")
                 params.append(after_norm)
         elif since_norm:
-            conditions.append("replace(created_at, ' ', 'T') >= ?")
+            conditions.append("created_at >= ?")
             params.append(since_norm)
         if until_norm:
-            conditions.append("replace(created_at, ' ', 'T') <= ?")
+            conditions.append("created_at <= ?")
             params.append(until_norm)
 
         order_dir = "ASC" if str(order).strip().upper() == "ASC" else "DESC"
@@ -762,7 +759,7 @@ class CourseRepository:
         query = f"""
             SELECT * FROM course_deltas
             {where_clause}
-            ORDER BY replace(created_at, ' ', 'T') {order_dir}, id {order_dir}
+            ORDER BY created_at {order_dir}, id {order_dir}
             LIMIT ?
         """
         params.append(limit)
@@ -788,7 +785,7 @@ class CourseRepository:
         if not rows:
             return
 
-        now_utc = datetime.now(timezone.utc).isoformat()
+        now_utc = format_utc_z()
         with self.db.transaction() as conn:
             conn.executemany(
                 """
@@ -815,7 +812,7 @@ class CourseRepository:
         if not records:
             return
 
-        now_utc = datetime.now(timezone.utc).isoformat()
+        now_utc = format_utc_z()
         with self.db.transaction() as conn:
             for r in records:
                 conn.execute(
@@ -837,13 +834,78 @@ class CourseRepository:
         """Prune quota snapshots older than specified days. Returns number of rows deleted."""
         if days <= 0:
             return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        cutoff = format_utc_z(datetime.now(timezone.utc) - timedelta(days=days))
         with self.db.transaction() as conn:
             cursor = conn.execute(
-                "DELETE FROM quota_snapshots WHERE replace(captured_at, ' ', 'T') < ?",
+                "DELETE FROM quota_snapshots WHERE captured_at < ?",
                 (cutoff,),
             )
             return cursor.rowcount
+
+    def _find_expired_run_ids(self, conn: sqlite3.Connection, cutoff_iso: str) -> list[str]:
+        """Find non-running scrape run IDs whose completion/start timestamp precedes cutoff_iso."""
+        rows = conn.execute(
+            "SELECT run_id, completed_at, started_at FROM scrape_runs WHERE status != ?",
+            (RunStatus.RUNNING.value,),
+        ).fetchall()
+        expired: list[str] = []
+        for row in rows:
+            raw_ts = row["completed_at"] or row["started_at"]
+            norm = normalize_utc_timestamp(raw_ts)
+            if norm and len(norm) == 27 and norm.endswith("Z") and norm < cutoff_iso:
+                expired.append(row["run_id"])
+        return expired
+
+    def prune_stale_data(
+        self,
+        *,
+        quota_days: int = 30,
+        delta_days: int = 90,
+        run_days: int = 90,
+        prune_orphan_syllabi: bool = True,
+    ) -> dict[str, int]:
+        """Prune expired quota snapshots, deltas, scrape runs, and unreferenced syllabi."""
+        now_utc = datetime.now(timezone.utc)
+        deleted = {
+            "quota_snapshots": 0,
+            "course_deltas": 0,
+            "scrape_runs": 0,
+            "orphan_syllabi": 0,
+        }
+        with self.db.transaction() as conn:
+            if quota_days > 0:
+                cutoff_q = format_utc_z(now_utc - timedelta(days=quota_days))
+                deleted["quota_snapshots"] = conn.execute(
+                    "DELETE FROM quota_snapshots WHERE captured_at < ?",
+                    (cutoff_q,),
+                ).rowcount
+            if delta_days > 0:
+                cutoff_d = format_utc_z(now_utc - timedelta(days=delta_days))
+                deleted["course_deltas"] = conn.execute(
+                    "DELETE FROM course_deltas WHERE created_at < ?",
+                    (cutoff_d,),
+                ).rowcount
+            if run_days > 0:
+                cutoff_r = format_utc_z(now_utc - timedelta(days=run_days))
+                expired_ids = self._find_expired_run_ids(conn, cutoff_r)
+                for i in range(0, len(expired_ids), 500):
+                    chunk = expired_ids[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    deleted["scrape_runs"] += conn.execute(
+                        f"DELETE FROM scrape_runs WHERE run_id IN ({placeholders})",
+                        chunk,
+                    ).rowcount
+            if prune_orphan_syllabi:
+                deleted["orphan_syllabi"] = conn.execute(
+                    """
+                    DELETE FROM course_syllabi
+                    WHERE syllabus_url NOT IN (
+                        SELECT DISTINCT syllabus_url FROM courses
+                        WHERE syllabus_url IS NOT NULL AND syllabus_url != ''
+                    )
+                    """
+                ).rowcount
+        return deleted
 
     def get_quota_snapshots(
         self,
@@ -869,19 +931,17 @@ class CourseRepository:
 
         if after_norm:
             if after_id is not None:
-                conditions.append(
-                    "(replace(captured_at, ' ', 'T') > ? OR (replace(captured_at, ' ', 'T') = ? AND id > ?))"
-                )
-                params.extend([after_norm, after_norm, after_id])
+                conditions.append("(captured_at, id) > (?, ?)")
+                params.extend([after_norm, after_id])
             else:
-                conditions.append("replace(captured_at, ' ', 'T') > ?")
+                conditions.append("captured_at > ?")
                 params.append(after_norm)
         elif since_norm:
-            conditions.append("replace(captured_at, ' ', 'T') >= ?")
+            conditions.append("captured_at >= ?")
             params.append(since_norm)
 
         if until_norm:
-            conditions.append("replace(captured_at, ' ', 'T') <= ?")
+            conditions.append("captured_at <= ?")
             params.append(until_norm)
 
         order_dir = "DESC" if str(order).strip().upper() == "DESC" else "ASC"
@@ -889,7 +949,7 @@ class CourseRepository:
         query = f"""
             SELECT * FROM quota_snapshots
             {where_clause}
-            ORDER BY replace(captured_at, ' ', 'T') {order_dir}, id {order_dir}
+            ORDER BY captured_at {order_dir}, id {order_dir}
             LIMIT ?
         """
         params.append(limit)

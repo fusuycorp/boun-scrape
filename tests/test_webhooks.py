@@ -14,6 +14,7 @@ from boun_scrape.feeds.webhooks import (
     WebhookDeliveryResult,
     WebhookDispatcher,
     compute_hmac_signature,
+    compute_webhook_signature,
     serialize_webhook_payload,
 )
 
@@ -58,6 +59,21 @@ class TestWebhookPayloadAndHmac:
 
         expected = hmac.new(
             secret.encode("utf-8"), payload, hashlib.sha256
+        ).hexdigest()
+        assert sig == expected
+        assert len(sig) == 64
+
+    def test_compute_webhook_signature(self) -> None:
+        secret = "super_secret_webhook_key"
+        ts = "2026-12-10T12:00:00+00:00"
+        event_type = "courses.deltas"
+        payload = b'{"hello": "world"}'
+        sig = compute_webhook_signature(secret, ts, event_type, payload)
+
+        expected = hmac.new(
+            secret.encode("utf-8"),
+            f"{ts}.{event_type}.".encode("utf-8") + payload,
+            hashlib.sha256,
         ).hexdigest()
         assert sig == expected
         assert len(sig) == 64
@@ -113,11 +129,18 @@ class TestWebhookDispatcher:
             assert results[0].status_code == 200
             assert results[0].attempts == 1
 
-            # Validate HMAC signature header
+            # Validate HMAC signature header and signed metadata headers
             assert "x-boun-signature" in received_headers
+            assert "x-boun-timestamp" in received_headers
+            assert received_headers.get("x-boun-event") == "custom"
             sig_header = received_headers["x-boun-signature"]
             assert sig_header.startswith("sha256=")
-            expected_sig = compute_hmac_signature(secret, received_body)
+            expected_sig = compute_webhook_signature(
+                secret,
+                received_headers["x-boun-timestamp"],
+                received_headers["x-boun-event"],
+                received_body,
+            )
             assert sig_header == f"sha256={expected_sig}"
 
     @pytest.mark.asyncio
@@ -334,4 +357,54 @@ class TestWebhookDispatcher:
         custom_settings = Settings(webhook_urls=["https://setting.com/hook1", "https://setting.com/hook2"])
         dispatcher = WebhookDispatcher(settings=custom_settings)
         assert dispatcher.urls == ["https://setting.com/hook1", "https://setting.com/hook2"]
+
+    @pytest.mark.asyncio
+    async def test_dispatch_rejects_3xx_redirect_without_retry(self) -> None:
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(302, headers={"Location": "https://evil.example/hook"})
+
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            dispatcher = WebhookDispatcher(
+                urls=["https://example.com/redirect"],
+                max_retries=3,
+                backoff_factor=0.01,
+                http_client=http_client,
+            )
+            results = await dispatcher.dispatch({"event": "test"})
+            assert len(results) == 1
+            assert results[0].success is False
+            assert results[0].status_code == 302
+            assert results[0].attempts == 1
+            assert attempts == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_fails_closed_in_production_without_secret(self) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(200)
+
+        prod_settings = Settings(
+            environment="production",
+            jwt_secret_key="prod_jwt_secret_key_for_unit_test",
+            admin_password_hash="$2b$12$AWoniBnnbFfjVI3tldX2wuOPEVNmik7mwrsM88M6C0ARftQv9WvvG",
+            webhook_urls=["https://example.com/hook"],
+            webhook_secret="",
+        )
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as http_client:
+            dispatcher = WebhookDispatcher(settings=prod_settings, http_client=http_client)
+            results = await dispatcher.dispatch({"event": "test"})
+            assert len(results) == 1
+            assert results[0].success is False
+            assert results[0].attempts == 0
+            assert "WEBHOOK_SECRET" in (results[0].error_message or "")
+            assert calls == 0
 

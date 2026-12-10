@@ -5,9 +5,46 @@ import sqlite3
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
+from boun_scrape.domain.models import SessionType
+from boun_scrape.scraper.slot_tokenizer import classify_session_type
+
 logger = logging.getLogger(__name__)
+
+
+def format_utc_z(dt: datetime | None = None) -> str:
+    """Format a datetime as fixed-width 27-char UTC Z string (YYYY-MM-DDTHH:MM:SS.ffffffZ)."""
+    if dt is None:
+        target = datetime.now(UTC)
+    elif dt.tzinfo is None:
+        target = dt.replace(tzinfo=UTC)
+    else:
+        target = dt.astimezone(UTC)
+    return target.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def normalize_utc_timestamp(ts: str | None) -> str | None:
+    """Normalize timestamp string/epoch to canonical 27-char UTC Z string for SQLite comparison."""
+    if ts is None:
+        return None
+    raw = ts.strip()
+    if not raw:
+        return None
+    try:
+        if raw.replace(".", "", 1).isdigit() and not ("-" in raw or ":" in raw):
+            dt = datetime.fromtimestamp(float(raw), tz=UTC)
+            return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+        norm = raw[:-1] + "+00:00" if (raw.endswith("Z") or raw.endswith("z")) else raw
+        if " " in norm and "T" not in norm:
+            norm = norm.replace(" ", "T", 1)
+
+        dt = datetime.fromisoformat(norm)
+        return format_utc_z(dt)
+    except (ValueError, TypeError, OverflowError):
+        return raw
 SCHEMA_SQL = """
 -- Departments table
 CREATE TABLE IF NOT EXISTS departments (
@@ -84,6 +121,8 @@ CREATE TABLE IF NOT EXISTS course_slots (
     day TEXT,
     hour TEXT,
     room TEXT,
+    session_type TEXT NOT NULL DEFAULT 'class',
+    slot_order INTEGER NOT NULL DEFAULT 0,
     slot_title TEXT,
     instructor TEXT
 );
@@ -115,7 +154,7 @@ CREATE TABLE IF NOT EXISTS course_deltas (
     diff_fields TEXT,
     previous_data TEXT,
     current_data TEXT,
-    created_at TIMESTAMP DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at TIMESTAMP DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
 );
 
 -- Quota snapshot log (append-only; one row per captured department-quota line per scrape)
@@ -133,7 +172,7 @@ CREATE TABLE IF NOT EXISTS quota_snapshots (
     is_consent INTEGER DEFAULT 0,
     is_unlimited INTEGER DEFAULT 0,
     available INTEGER,
-    captured_at TIMESTAMP DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    captured_at TIMESTAMP DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_courses_term_dept ON courses(term, department);
@@ -144,13 +183,13 @@ CREATE INDEX IF NOT EXISTS idx_course_slots_day_hour ON course_slots(day, hour);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_run_id ON course_deltas(run_id);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at ON course_deltas(created_at);
 CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created ON course_deltas(term, created_at);
-CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_iso ON course_deltas(replace(created_at, ' ', 'T'), id);
-CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_iso ON course_deltas(term, replace(created_at, ' ', 'T'), id);
+CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_id ON course_deltas(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_id ON course_deltas(term, created_at, id);
 CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_code_sec ON quota_snapshots(term, course_code, section);
 CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at ON quota_snapshots(captured_at);
 CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured ON quota_snapshots(term, captured_at);
-CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_iso ON quota_snapshots(replace(captured_at, ' ', 'T'), id);
-CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_iso ON quota_snapshots(term, replace(captured_at, ' ', 'T'), id);
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_id ON quota_snapshots(captured_at, id);
+CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_id ON quota_snapshots(term, captured_at, id);
 """
 
 class DatabaseManager:
@@ -243,21 +282,82 @@ class DatabaseManager:
                 conn.commit()
         return existing
 
+    def _backfill_slot_session_types(self, conn: sqlite3.Connection) -> None:
+        """Backfill typed session_type ('class'|'ps'|'lab') on legacy course_slots rows."""
+        rows = conn.execute(
+            """
+            SELECT s.id, s.slot_title, c.course_name
+            FROM course_slots AS s
+            LEFT JOIN courses AS c ON c.id = s.course_id
+            WHERE (s.session_type IS NULL OR s.session_type = '' OR s.session_type = 'class')
+              AND s.slot_title IS NOT NULL
+              AND trim(s.slot_title) != ''
+            """
+        ).fetchall()
+        updates: list[tuple[str, int]] = []
+        for row in rows:
+            title = str(row["slot_title"] or "").strip()
+            course_name = str(row["course_name"] or "").strip()
+            is_cont = bool(course_name) and title.lower() != course_name.lower()
+            st = classify_session_type(title, is_continuation=is_cont)
+            if st != SessionType.CLASS:
+                updates.append((st.value, int(row["id"])))
+        if updates:
+            conn.executemany(
+                "UPDATE course_slots SET session_type = ? WHERE id = ?", updates
+            )
+
+    def _backfill_slot_orders(self, conn: sqlite3.Connection) -> None:
+        """Assign deterministic 0-based slot_order for legacy multi-slot courses still at 0."""
+        conn.execute(
+            """
+            WITH legacy_courses AS (
+                SELECT course_id
+                FROM course_slots
+                GROUP BY course_id
+                HAVING COUNT(*) > 1 AND MAX(COALESCE(slot_order, 0)) = 0
+            ),
+            numbered AS (
+                SELECT
+                    s.id AS slot_id,
+                    ROW_NUMBER() OVER (PARTITION BY s.course_id ORDER BY s.id ASC) - 1 AS seq
+                FROM course_slots AS s
+                JOIN legacy_courses AS lc ON lc.course_id = s.course_id
+            )
+            UPDATE course_slots
+            SET slot_order = (SELECT seq FROM numbered WHERE numbered.slot_id = course_slots.id)
+            WHERE id IN (SELECT slot_id FROM numbered)
+            """
+        )
+
+    def _backfill_column_timestamps(
+        self, conn: sqlite3.Connection, table: str, column: str
+    ) -> None:
+        """Backfill legacy timestamp rows into canonical 27-char UTC Z format."""
+        rows = conn.execute(
+            f"SELECT id, {column} FROM {table} "
+            f"WHERE {column} IS NOT NULL AND (length({column}) != 27 OR {column} NOT GLOB '????-??-??T??:??:??.??????Z')"
+        ).fetchall()
+        updates: list[tuple[str, int]] = []
+        for row in rows:
+            raw = row[1]
+            norm = normalize_utc_timestamp(raw)
+            if norm and norm != raw:
+                updates.append((norm, row[0]))
+        if updates:
+            conn.executemany(f"UPDATE {table} SET {column} = ? WHERE id = ?", updates)
+
     def _backfill_legacy_data(self, conn: sqlite3.Connection) -> None:
-        """Apply idempotent timestamp, department, and slot-room backfills on legacy DBs."""
+        """Apply idempotent timestamp, department, session_type, order, and slot-room backfills."""
         try:
-            conn.execute(
-                "UPDATE quota_snapshots SET captured_at = replace(captured_at, ' ', 'T') "
-                "WHERE captured_at LIKE '% %' AND captured_at NOT LIKE '%T%'"
-            )
-            conn.execute(
-                "UPDATE course_deltas SET created_at = replace(created_at, ' ', 'T') "
-                "WHERE created_at LIKE '% %' AND created_at NOT LIKE '%T%'"
-            )
+            self._backfill_column_timestamps(conn, "quota_snapshots", "captured_at")
+            self._backfill_column_timestamps(conn, "course_deltas", "created_at")
             conn.execute(
                 "UPDATE course_deltas SET department = substr(course_code, 1, instr(course_code, ' ') - 1) "
                 "WHERE (department IS NULL OR department = '') AND course_code LIKE '% %'"
             )
+            self._backfill_slot_session_types(conn)
+            self._backfill_slot_orders(conn)
             eff_prev_title_expr = """
                 COALESCE(
                     NULLIF(trim(prev.slot_title), ''),
@@ -266,6 +366,7 @@ class DatabaseManager:
                         FROM course_slots AS anc
                         WHERE anc.course_id = prev.course_id
                           AND anc.day = prev.day
+                          AND anc.session_type = prev.session_type
                           AND anc.room = prev.room
                           AND cast(anc.hour AS INTEGER) < cast(prev.hour AS INTEGER)
                           AND anc.slot_title IS NOT NULL
@@ -278,6 +379,7 @@ class DatabaseManager:
             slot_match_cond = f"""
                 prev.course_id = course_slots.course_id
                 AND prev.day = course_slots.day
+                AND prev.session_type = course_slots.session_type
                 AND cast(prev.hour AS INTEGER) = cast(course_slots.hour AS INTEGER) - 1
                 AND prev.room IS NOT NULL
                 AND prev.room != ''
@@ -385,6 +487,8 @@ class DatabaseManager:
                 ("day", "TEXT"),
                 ("hour", "TEXT"),
                 ("room", "TEXT"),
+                ("session_type", "TEXT NOT NULL DEFAULT 'class'"),
+                ("slot_order", "INTEGER NOT NULL DEFAULT 0"),
                 ("slot_title", "TEXT"),
                 ("instructor", "TEXT"),
             ],
@@ -405,10 +509,14 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_departments_term ON departments(term)",
             "CREATE INDEX IF NOT EXISTS idx_scrape_runs_term_started ON scrape_runs(term, started_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_scrape_runs_started ON scrape_runs(started_at DESC)",
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_iso ON course_deltas(replace(created_at, ' ', 'T'), id)",
-            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_iso ON course_deltas(term, replace(created_at, ' ', 'T'), id)",
-            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_iso ON quota_snapshots(replace(captured_at, ' ', 'T'), id)",
-            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_iso ON quota_snapshots(term, replace(captured_at, ' ', 'T'), id)",
+            "DROP INDEX IF EXISTS idx_course_deltas_created_at_iso",
+            "DROP INDEX IF EXISTS idx_course_deltas_term_created_iso",
+            "DROP INDEX IF EXISTS idx_quota_snapshots_captured_at_iso",
+            "DROP INDEX IF EXISTS idx_quota_snapshots_term_captured_iso",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_created_at_id ON course_deltas(created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_course_deltas_term_created_id ON course_deltas(term, created_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_captured_at_id ON quota_snapshots(captured_at, id)",
+            "CREATE INDEX IF NOT EXISTS idx_quota_snapshots_term_captured_id ON quota_snapshots(term, captured_at, id)",
         ):
             conn.execute(index_sql)
 
@@ -452,13 +560,15 @@ class DatabaseManager:
             day TEXT,
             hour TEXT,
             room TEXT,
+            session_type TEXT NOT NULL DEFAULT 'class',
+            slot_order INTEGER NOT NULL DEFAULT 0,
             slot_title TEXT,
             instructor TEXT
         )
         """,
         """
-        INSERT OR IGNORE INTO course_slots_new (id, course_id, day, hour, room, slot_title, instructor)
-            SELECT id, course_id, day, hour, room, slot_title, instructor FROM course_slots
+        INSERT OR IGNORE INTO course_slots_new (id, course_id, day, hour, room, session_type, slot_order, slot_title, instructor)
+            SELECT id, course_id, day, hour, room, COALESCE(session_type, 'class'), COALESCE(slot_order, 0), slot_title, instructor FROM course_slots
         """,
         "DROP TABLE course_slots",
         "ALTER TABLE course_slots_new RENAME TO course_slots",

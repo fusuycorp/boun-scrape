@@ -1,7 +1,8 @@
 """Unit and integration tests for ScrapeScheduler runner and execution cycle."""
 
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import httpx
 import pytest
@@ -1102,4 +1103,154 @@ class TestScrapeScheduler:
         assert isinstance(by_code["CMPE150"]["id"], int)
         assert isinstance(by_code["PHYS101"]["id"], int)
         await scheduler.aclose()
+
+    @pytest.mark.asyncio
+    async def test_cycle_state_recovers_when_save_scrape_run_fails(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        db_mgr = DatabaseManager(str(tmp_path / "lockout.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        scheduler = ScrapeScheduler(repository=repo, export_dir=tmp_path / "exports")
+
+        with patch.object(
+            repo, "save_scrape_run", side_effect=sqlite3.OperationalError("database is locked")
+        ):
+            with pytest.raises(sqlite3.OperationalError):
+                await scheduler.execute_scrape_cycle(export=False, dispatch_webhooks=False)
+
+        assert scheduler.is_scraping is False
+        assert scheduler._cycle_state.value == "idle"
+        assert scheduler.get_status()["is_scraping"] is False
+
+        # Subsequent scrape succeeds cleanly once DB lock clears
+        with (
+            patch("boun_scrape.scheduler.runner.fetch_semester_page", new=AsyncMock(return_value=({"__VIEWSTATE": "x"}, ["2026/2027-1"]))),
+            patch(
+                "boun_scrape.scheduler.runner.scrape_term_pipeline",
+                new=AsyncMock(
+                    return_value=TermScrapeResult(
+                        courses=[],
+                        departments=[],
+                        succeeded_departments=[],
+                        failed_departments=[],
+                    )
+                ),
+            ),
+        ):
+            summary = await scheduler.execute_scrape_cycle(export=False, dispatch_webhooks=False)
+            assert summary.status == RunStatus.COMPLETED
+        await scheduler.aclose()
+
+    @pytest.mark.asyncio
+    async def test_schedule_loop_passes_configured_capture_quota_and_respects_pending_launch(
+        self, tmp_path: Path
+    ) -> None:
+        from boun_scrape.config import Settings
+        from boun_scrape.domain.models import SchedulerDaemonState
+
+        db_mgr = DatabaseManager(str(tmp_path / "daemon_quota.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+
+        settings_on = Settings(db_path=str(tmp_path / "daemon_quota.db"), scraper_capture_quota=True)
+        scheduler = ScrapeScheduler(repository=repo, export_dir=tmp_path / "exports", settings=settings_on)
+
+        captured_calls: list[dict[str, Any]] = []
+
+        async def fake_execute(**kwargs):
+            captured_calls.append(kwargs)
+            scheduler._daemon_state = SchedulerDaemonState.STOPPED
+            return MagicMock()
+
+        scheduler._daemon_state = SchedulerDaemonState.RUNNING
+        scheduler._next_run_time = None
+        with (
+            patch.object(scheduler, "_sleep_until_wake", new=AsyncMock(return_value=False)),
+            patch.object(scheduler, "execute_scrape_cycle", side_effect=fake_execute),
+        ):
+            await scheduler._schedule_loop()
+
+        assert len(captured_calls) == 1
+        assert captured_calls[0]["capture_quota"] is True
+        assert captured_calls[0]["respect_freshness_ttl"] is True
+
+        # _pending_launch=True causes _schedule_loop to skip without stealing the cycle
+        scheduler._daemon_state = SchedulerDaemonState.RUNNING
+        scheduler._pending_launch = True
+        sleep_calls = 0
+
+        async def stop_on_second_sleep(_timeout: float) -> bool:
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls >= 2:
+                scheduler._daemon_state = SchedulerDaemonState.STOPPED
+                return True
+            return False
+
+        with (
+            patch.object(scheduler, "_sleep_until_wake", side_effect=stop_on_second_sleep),
+            patch.object(scheduler, "execute_scrape_cycle", new=AsyncMock()) as mock_exec,
+        ):
+            await scheduler._schedule_loop()
+        mock_exec.assert_not_awaited()
+        scheduler._pending_launch = False
+        await scheduler.aclose()
+
+    @pytest.mark.asyncio
+    async def test_all_terms_cycle_lock_and_auto_cookie_reload_and_cycle_prune(
+        self, tmp_path: Path
+    ) -> None:
+        cookie_file = tmp_path / "cookies.txt"
+        cookie_file.write_text("ASP.NET_SessionId=init", encoding="utf-8")
+
+        db_mgr = DatabaseManager(str(tmp_path / "all_terms_lock.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        client = BounScraperClient(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
+            cookies_path=str(cookie_file),
+            min_jitter=0,
+            max_jitter=0,
+        )
+        scheduler = ScrapeScheduler(
+            repository=repo,
+            client=client,
+            export_dir=tmp_path / "exports",
+            enable_catalog_crawl=False,
+        )
+
+        # Auto-reload cookies when cookies_path changes on disk before cycle start
+        cookie_file.write_text("ASP.NET_SessionId=rotated; ASPSESSIONIDNEW=abc123", encoding="utf-8")
+        started_first = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def blocking_pipeline(*_args, **kwargs):
+            started_first.set()
+            await release_first.wait()
+            return TermScrapeResult(
+                courses=[],
+                departments=[],
+                succeeded_departments=[],
+                failed_departments=[],
+            )
+
+        with (
+            patch("boun_scrape.scheduler.runner.discover_terms", new=AsyncMock(return_value=["2026/2027-1"])),
+            patch("boun_scrape.scheduler.runner.scrape_term_pipeline", side_effect=blocking_pipeline),
+            patch.object(repo, "prune_stale_data", side_effect=RuntimeError("prune failure must not abort")) as mock_prune,
+        ):
+            task = asyncio.create_task(scheduler.execute_all_terms_cycle(export=False, dispatch_webhooks=False))
+            await started_first.wait()
+            assert scheduler.is_scraping is True
+            with pytest.raises(ScrapeAlreadyRunningError):
+                await scheduler.execute_all_terms_cycle(export=False, dispatch_webhooks=False)
+            release_first.set()
+            summaries = await task
+
+        assert len(summaries) == 1
+        assert client.cookies.get("ASPSESSIONIDNEW") == "abc123"
+        mock_prune.assert_called_once()
+        await scheduler.aclose()
+        await client.aclose()
 

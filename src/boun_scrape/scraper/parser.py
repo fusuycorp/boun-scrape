@@ -4,8 +4,12 @@ import re
 import urllib.parse
 from bs4 import BeautifulSoup, Comment, SoupStrainer, Tag
 
-from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord
-from boun_scrape.scraper.slot_tokenizer import build_slots
+from boun_scrape.domain.models import Course, CourseSlot, Department, QuotaRecord, SessionType
+from boun_scrape.scraper.slot_tokenizer import (
+    build_slots,
+    classify_session_type,
+    tr_ascii_fold,
+)
 
 
 def _parse_float(val: str | None) -> float:
@@ -106,28 +110,9 @@ def parse_departments_from_html(html: str) -> list[Department]:
     return departments
 
 
-_TR_FOLD_TABLE = str.maketrans(
-    {
-        "İ": "i",
-        "I": "i",
-        "ı": "i",
-        "Ş": "s",
-        "ş": "s",
-        "Ğ": "g",
-        "ğ": "g",
-        "Ü": "u",
-        "ü": "u",
-        "Ö": "o",
-        "ö": "o",
-        "Ç": "c",
-        "ç": "c",
-    }
-)
-
-
 def _tr_ascii_fold(text: str) -> str:
     """Fold Turkish and English strings consistently into ASCII-safe lowercase."""
-    return (text or "").translate(_TR_FOLD_TABLE).lower().replace("\u0307", "")
+    return tr_ascii_fold(text)
 
 
 _DEFAULT_COLUMN_MAP: dict[str, int] = {
@@ -300,16 +285,20 @@ def parse_schedules_from_html(
         )
         days_str = _get_cell_text(tds, col_map.get("days"))
         hours_str = _get_cell_text(tds, col_map.get("hours"))
-        rooms_raw = _extract_delimited_cell(tds, col_map.get("rooms"), "|")
+        rooms_idx = col_map.get("rooms")
+        room_cell = tds[rooms_idx] if rooms_idx is not None and rooms_idx < len(tds) else None
+        is_continuation = not code_sec
+        session_type = classify_session_type(slot_title, is_continuation=is_continuation)
         slots = build_slots(
             day_str=days_str,
             hour_str=hours_str,
-            room_raw=rooms_raw,
+            room_cell=room_cell,
             slot_title=slot_title or None,
             instructor=instructor or None,
+            session_type=session_type,
         )
 
-        if not code_sec:
+        if is_continuation:
             if last_key is not None and last_key in courses_by_key:
                 courses_by_key[last_key].slots.extend(slots)
             continue
@@ -350,6 +339,8 @@ def parse_schedules_from_html(
         last_key = key
 
     for course in courses:
+        for idx, slot in enumerate(course.slots):
+            slot.slot_order = idx
         forward_fill_course_rooms(course)
 
     return courses
@@ -407,17 +398,17 @@ def _forward_fill_day_slots(day_slots: list[CourseSlot]) -> None:
 
 
 def forward_fill_course_slots(slots: list[CourseSlot]) -> list[CourseSlot]:
-    """Forward-fill blank room values across contiguous hours of the same day and session block."""
+    """Forward-fill blank room values across contiguous hours strictly within (day, session_type)."""
     if not slots:
         return slots
 
-    slots_by_day: dict[str, list[CourseSlot]] = {}
+    slots_by_group: dict[tuple[str, SessionType], list[CourseSlot]] = {}
     for slot in slots:
         if slot.day and slot.day.upper() != "TBA":
-            slots_by_day.setdefault(slot.day, []).append(slot)
+            slots_by_group.setdefault((slot.day, slot.session_type), []).append(slot)
 
-    for day_slots in slots_by_day.values():
-        _forward_fill_day_slots(day_slots)
+    for group_slots in slots_by_group.values():
+        _forward_fill_day_slots(group_slots)
 
     return slots
 
@@ -492,7 +483,7 @@ def parse_quota_from_html(html: str) -> list[QuotaRecord]:
 
 
 _COURSE_CODE_HEAD_RE = re.compile(
-    r"^([A-ZÇĞİÖŞÜ]{2,8}\s*\d{3}[A-Z]?)\b(.*)$"
+    r"^([A-ZÇĞİÖŞÜ]{2,8}\s*(?:\d{3}[A-Z]?|\d{2}[A-Z]))\b(.*)$"
 )
 
 

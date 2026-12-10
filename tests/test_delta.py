@@ -1,7 +1,7 @@
 """Unit tests for course hashing and delta detection."""
 
 from boun_scrape.domain.events import ChangeType
-from boun_scrape.domain.models import Course, CourseSlot
+from boun_scrape.domain.models import Course, CourseSlot, SessionType
 from boun_scrape.pipeline.delta import (
     compute_course_hash,
     compute_deltas,
@@ -132,6 +132,27 @@ class TestDeltaEngine:
         assert room_event.old_value is not None and room_event.old_value["rooms"] == ["NH101"]
         assert room_event.new_value is not None and room_event.new_value["rooms"] == ["KB405"]
         assert room_event.new_value["slots"][0]["room"] == "KB405"
+        assert room_event.new_value["slots"][0]["session_type"] == "class"
+        assert room_event.new_value["slots"][0]["slot_order"] == 0
+
+    def test_delta_session_type_change_emits_slots_changed(self) -> None:
+        c_old = _make_sample_course(
+            slots=[CourseSlot(day="T", hour="7", room="BM B4", session_type=SessionType.CLASS, slot_order=0, slot_title="P.S.")]
+        )
+        c_new = _make_sample_course(
+            slots=[CourseSlot(day="T", hour="7", room="BM B4", session_type=SessionType.PS, slot_order=0, slot_title="P.S.")]
+        )
+        deltas = compute_deltas(
+            previous_courses=[c_old],
+            current_courses=[c_new],
+            run_id="run-1",
+            term="2026/2027-1",
+        )
+        assert any(d.change_type == ChangeType.SLOTS_CHANGED for d in deltas)
+        ev = next(d for d in deltas if d.change_type == ChangeType.SLOTS_CHANGED)
+        assert ev.new_value is not None
+        assert ev.new_value["slots"][0]["session_type"] == "ps"
+        assert ev.new_value["slots"][0]["slot_order"] == 0
 
     def test_delta_slots_changed(self) -> None:
         slot_old = [CourseSlot(day="M", hour="1", room="NH101")]

@@ -126,7 +126,7 @@ export default function CourseData() {
     };
   }, [fetchCourses]);
 
-  const daysList = ['M', 'T', 'W', 'Th', 'F', 'Sa'];
+  const daysList = ['M', 'T', 'W', 'Th', 'F', 'St'];
 
   // CSV Exporter using Blob with UTF-8 BOM
   const exportCSV = () => {

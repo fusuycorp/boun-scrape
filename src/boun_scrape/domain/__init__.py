@@ -31,6 +31,7 @@ from boun_scrape.domain.models import (
     SchedulerDaemonState,
     ScrapeRunSummary,
     ScrapeSnapshot,
+    SessionType,
 )
 
 __all__ = [
@@ -59,5 +60,6 @@ __all__ = [
     "ScrapeRunDTO",
     "ScrapeRunSummary",
     "ScrapeSnapshot",
+    "SessionType",
     "TermCoverageSummaryDTO",
 ]

@@ -19,7 +19,7 @@ from boun_scrape.domain.dto import (
     quota_snapshot_to_dto,
     run_to_dto,
 )
-from boun_scrape.pipeline.exporter import _sanitize_term, generate_all_exports
+from boun_scrape.pipeline.exporter import _sanitize_term, export_single_term
 from boun_scrape.storage.repository import CourseRepository
 
 router = APIRouter(tags=["Feeds"], dependencies=[Depends(feeds_rate_limit_dep)])
@@ -218,38 +218,23 @@ async def download_export(
         async with _get_export_lock():
             target_path = _find_existing_export_path(export_dir, file_prefix, ext, term_candidates)
             if target_path is None:
-                courses: list[Any] = []
-                resolved_term = term
                 for cand in term_candidates:
-                    courses = await asyncio.to_thread(repo.get_courses_by_term, cand)
-                    if courses:
-                        resolved_term = cand
+                    written = await asyncio.to_thread(
+                        export_single_term,
+                        repo,
+                        cand,
+                        output_dir=export_dir,
+                        format=fmt,
+                    )
+                    if written:
+                        target_path = next(iter(written.values()))
                         break
 
-                if not courses:
+                if target_path is None:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,
                         detail=f"No courses or exports available for term '{term}'.",
                     )
-                syl_urls = list({c.syllabus_url for c in courses if c.syllabus_url})
-                # generate_all_exports writes courses_{term}.db alongside corpus; always fetch raw bytes to avoid poisoning cached SQLite exports.
-                syllabi_by_url = (
-                    await asyncio.to_thread(
-                        repo.get_syllabi_by_urls, syl_urls, include_raw_bytes=True
-                    )
-                    if syl_urls
-                    else {}
-                )
-                catalog_by_code = await asyncio.to_thread(repo.get_catalog_descriptions)
-                await asyncio.to_thread(
-                    generate_all_exports,
-                    term=resolved_term,
-                    courses=courses,
-                    output_dir=export_dir,
-                    syllabi_by_url=syllabi_by_url,
-                    catalog_by_code=catalog_by_code,
-                )
-                target_path = export_dir / f"{file_prefix}_{_sanitize_term(resolved_term)}.{ext}"
 
     if not target_path or not target_path.exists():
         raise HTTPException(

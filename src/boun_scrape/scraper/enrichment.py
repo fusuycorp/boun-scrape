@@ -10,11 +10,12 @@ import socket
 import urllib.parse
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError
+from pypdf.errors import DependencyError, PdfReadError
 
 from boun_scrape.domain.models import CatalogDescription, Course, CourseSyllabus
 from boun_scrape.scraper.client import (
@@ -48,9 +49,13 @@ _REGISTRATION_HOSTS = frozenset({"registration.bogazici.edu.tr", "registration.b
 
 
 def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Reject non-public IPs (loopback, private RFC1918, link-local metadata, reserved)."""
+    """Reject non-global IPs (CGNAT 100.64/10, loopback, RFC1918, link-local, reserved)."""
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None and _is_disallowed_ip(mapped):
+        return True
     return (
-        ip_obj.is_private
+        not ip_obj.is_global
+        or ip_obj.is_private
         or ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
@@ -59,8 +64,8 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
-async def _verify_resolved_ips(hostname: str, port: int) -> None:
-    """Resolve DNS for hostname and reject any private/reserved target IPs."""
+async def _resolve_and_validate_ips(hostname: str, port: int) -> list[str]:
+    """Resolve DNS for hostname, reject any disallowed IP, and return unique validated IPs."""
     loop = asyncio.get_running_loop()
     try:
         addr_info = await loop.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -70,14 +75,26 @@ async def _verify_resolved_ips(hostname: str, port: int) -> None:
     if not addr_info:
         raise ValueError(f"No DNS records found for '{hostname}'")
 
+    validated_ips: list[str] = []
+    seen: set[str] = set()
     for _family, _socktype, _proto, _canonname, sockaddr in addr_info:
         ip_obj = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
         if _is_disallowed_ip(ip_obj):
             raise ValueError(f"Blocked DNS resolution to disallowed IP '{ip_obj}' for '{hostname}'")
+        canonical_ip = str(ip_obj)
+        if canonical_ip not in seen:
+            seen.add(canonical_ip)
+            validated_ips.append(canonical_ip)
+    return validated_ips
 
 
-async def validate_external_url(url: str, *, resolve_dns: bool = True) -> str:
-    """Validate an external syllabus/catalog URL against SSRF and unsafe schemes."""
+async def _verify_resolved_ips(hostname: str, port: int) -> None:
+    """Resolve DNS for hostname and reject any private/reserved target IPs."""
+    await _resolve_and_validate_ips(hostname, port)
+
+
+async def resolve_and_validate_url(url: str, *, resolve_dns: bool = True) -> tuple[str, list[str]]:
+    """Validate an external URL against SSRF and return (url, validated_ips)."""
     parsed = urllib.parse.urlparse((url or "").strip())
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"Unsupported URL scheme: '{parsed.scheme}'")
@@ -96,12 +113,56 @@ async def validate_external_url(url: str, *, resolve_dns: bool = True) -> str:
     if ip_literal is not None:
         if _is_disallowed_ip(ip_literal):
             raise ValueError(f"Blocked disallowed IP address: '{hostname}'")
-        return url
+        return url, [str(ip_literal)]
 
     if resolve_dns:
         port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-        await _verify_resolved_ips(hostname, port)
-    return url
+        ips = await _resolve_and_validate_ips(hostname, port)
+        return url, ips
+    return url, []
+
+
+async def validate_external_url(url: str, *, resolve_dns: bool = True) -> str:
+    """Validate an external syllabus/catalog URL against SSRF and unsafe schemes."""
+    validated_url, _ = await resolve_and_validate_url(url, resolve_dns=resolve_dns)
+    return validated_url
+
+
+def _build_pinned_target(
+    url: str, pinned_ip: str | None
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Rewrite URL host to pinned_ip with Host header and HTTPS SNI hostname extension."""
+    if pinned_ip is None:
+        return url, {}, {}
+    parsed = urllib.parse.urlparse(url)
+    host_literal = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{host_literal}:{parsed.port}" if parsed.port else host_literal
+    pinned_url = urllib.parse.urlunparse(parsed._replace(netloc=pinned_netloc))
+    raw_netloc = parsed.netloc.rsplit("@", 1)[-1]
+    headers = {"Host": raw_netloc} if raw_netloc else {}
+    extensions: dict[str, Any] = {}
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if parsed.scheme.lower() == "https" and hostname:
+        try:
+            ipaddress.ip_address(hostname)
+        except ValueError:
+            extensions["sni_hostname"] = hostname
+    return pinned_url, headers, extensions
+
+
+async def _gather_tasks_with_cleanup(coros: list[Any]) -> list[Any]:
+    """Run coroutines via tasks and cancel unfinished siblings if any raises."""
+    if not coros:
+        return []
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        return list(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _resolve_url(base_url: str, raw_url: str) -> str:
@@ -147,8 +208,11 @@ def extract_text_from_bytes(
             reader = PdfReader(io.BytesIO(raw_bytes))
             pages_text = [(page.extract_text() or "") for page in reader.pages]
             return _normalize_text("\n".join(pages_text))
-        except (PdfReadError, ValueError, TypeError, OSError, KeyError) as exc:
+        except (PdfReadError, DependencyError, ValueError, TypeError, OSError, KeyError) as exc:
             logger.warning("Failed to extract text from PDF %s: %s", url or "<bytes>", exc)
+            return ""
+        except Exception as exc:
+            logger.warning("Unexpected error extracting text from PDF %s: %s", url or "<bytes>", exc)
             return ""
 
     if "html" in ctype or url_lower.endswith((".htm", ".html", ".asp", ".aspx")):
@@ -196,13 +260,13 @@ async def _fetch_desc_pages(
                 if syl_link:
                     syl_link = urllib.parse.urljoin(abs_desc_url, syl_link.strip())
                 desc_results[abs_desc_url] = (desc_link, syl_link)
-            except (RecaptchaBlockedError, SessionExpiredError):
+            except (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError):
                 raise
             except (httpx.HTTPError, BounError) as exc:
                 logger.warning("Failed fetching desc page %s: %s", abs_desc_url, exc)
                 failed_desc_urls.add(abs_desc_url)
 
-    await asyncio.gather(*[_fetch_one(u) for u in unique_desc_urls])
+    await _gather_tasks_with_cleanup([_fetch_one(u) for u in unique_desc_urls])
     return desc_results, failed_desc_urls
 
 
@@ -238,6 +302,69 @@ def _apply_desc_links_to_courses(
     return unique_syllabus_urls
 
 
+async def _read_capped_stream_body(resp: httpx.Response, current_url: str, max_bytes: int) -> bytes:
+    """Stream an HTTP response body while enforcing max_bytes."""
+    content_len = resp.headers.get("content-length")
+    if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+        raise ValueError(
+            f"Syllabus exceeds max size ({content_len} > {max_bytes} bytes): {current_url}"
+        )
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(
+                f"Syllabus stream exceeded max size ({max_bytes} bytes): {current_url}"
+            )
+    return bytes(buf)
+
+
+async def _execute_pinned_stream_hop(
+    ext_client: httpx.AsyncClient,
+    current_url: str,
+    pinned_ips: list[str],
+    base_headers: dict[str, str],
+    *,
+    resolve_dns: bool,
+    max_bytes: int,
+) -> tuple[str, int, bytes | str, httpx.Headers]:
+    """Execute one GET stream hop pinned to validated IPs with ConnectError fallback."""
+    targets: list[str | None] = list(pinned_ips) if (resolve_dns and pinned_ips) else [None]
+    for idx, pinned_ip in enumerate(targets):
+        target_url, pin_headers, extensions = _build_pinned_target(current_url, pinned_ip)
+        req_headers = {**base_headers, **pin_headers}
+        stream_kwargs: dict[str, Any] = {
+            "headers": req_headers or None,
+            "follow_redirects": False,
+        }
+        if extensions:
+            stream_kwargs["extensions"] = extensions
+        try:
+            async with ext_client.stream("GET", target_url, **stream_kwargs) as resp:
+                if resp.status_code in _REDIRECT_STATUS_CODES:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise httpx.HTTPStatusError(
+                            f"HTTP {resp.status_code} missing Location",
+                            request=resp.request,
+                            response=resp,
+                        )
+                    return "redirect", resp.status_code, location.strip(), resp.headers
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {resp.status_code}", request=resp.request, response=resp
+                    )
+                if resp.status_code == 304:
+                    return "done", 304, b"", resp.headers
+                body = await _read_capped_stream_body(resp, current_url, max_bytes)
+                return "done", resp.status_code, body, resp.headers
+        except httpx.ConnectError:
+            if idx + 1 < len(targets):
+                continue
+            raise
+    raise ValueError(f"No target IP available for {current_url}")
+
+
 async def _stream_capped_external_response(
     ext_client: httpx.AsyncClient,
     syl_url: str,
@@ -246,52 +373,31 @@ async def _stream_capped_external_response(
     resolve_dns: bool,
     max_bytes: int = MAX_SYLLABUS_BYTES,
 ) -> tuple[int, bytes, httpx.Headers]:
-    """Fetch an external syllabus with manual SSRF redirect checks and bounded RAM streaming."""
-    current_url = await validate_external_url(syl_url, resolve_dns=resolve_dns)
+    """Fetch an external syllabus with manual SSRF redirect checks, IP pinning, and bounded RAM."""
+    current_url, pinned_ips = await resolve_and_validate_url(syl_url, resolve_dns=resolve_dns)
     initial_origin = urllib.parse.urlparse(current_url).netloc.lower()
 
     for _hop in range(MAX_EXTERNAL_REDIRECTS + 1):
-        req_headers = (
-            cond_headers
+        base_headers = (
+            dict(cond_headers)
             if urllib.parse.urlparse(current_url).netloc.lower() == initial_origin
-            else None
+            else {}
         )
-        async with ext_client.stream(
-            "GET", current_url, headers=req_headers, follow_redirects=False
-        ) as resp:
-            if resp.status_code in _REDIRECT_STATUS_CODES:
-                location = resp.headers.get("location")
-                if not location:
-                    raise httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code} missing Location",
-                        request=resp.request,
-                        response=resp,
-                    )
-                next_url = urllib.parse.urljoin(current_url, location.strip())
-                current_url = await validate_external_url(next_url, resolve_dns=resolve_dns)
-                continue
-
-            if resp.status_code >= 400:
-                raise httpx.HTTPStatusError(
-                    f"HTTP {resp.status_code}", request=resp.request, response=resp
-                )
-            if resp.status_code == 304:
-                return 304, b"", resp.headers
-
-            content_len = resp.headers.get("content-length")
-            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
-                raise ValueError(
-                    f"Syllabus exceeds max size ({content_len} > {max_bytes} bytes): {current_url}"
-                )
-
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes():
-                buf.extend(chunk)
-                if len(buf) > max_bytes:
-                    raise ValueError(
-                        f"Syllabus stream exceeded max size ({max_bytes} bytes): {current_url}"
-                    )
-            return resp.status_code, bytes(buf), resp.headers
+        outcome, status_code, payload, resp_headers = await _execute_pinned_stream_hop(
+            ext_client,
+            current_url,
+            pinned_ips,
+            base_headers,
+            resolve_dns=resolve_dns,
+            max_bytes=max_bytes,
+        )
+        if outcome == "redirect":
+            next_url = urllib.parse.urljoin(current_url, str(payload))
+            current_url, pinned_ips = await resolve_and_validate_url(
+                next_url, resolve_dns=resolve_dns
+            )
+            continue
+        return status_code, bytes(payload), resp_headers
 
     raise ValueError(f"Exceeded max redirects ({MAX_EXTERNAL_REDIRECTS}) for {syl_url}")
 
@@ -408,13 +514,16 @@ async def _fetch_syllabus_batch(
                     fetched_syllabi[syl_url] = syl
                     if is_dirty:
                         dirty_urls.add(syl_url)
-            except (RecaptchaBlockedError, SessionExpiredError):
+            except (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError):
                 raise
             except (httpx.HTTPError, BounError, ValueError) as exc:
                 logger.warning("Failed fetching syllabus %s: %s", syl_url, exc)
                 failed_syl_urls.add(syl_url)
+            except Exception as exc:
+                logger.warning("Unexpected error fetching syllabus %s: %s", syl_url, exc)
+                failed_syl_urls.add(syl_url)
 
-    await asyncio.gather(*[_fetch_one(u) for u in unique_syllabus_urls])
+    await _gather_tasks_with_cleanup([_fetch_one(u) for u in unique_syllabus_urls])
     if verified_urls_out is not None:
         verified_urls_out.extend(
             u for u in fetched_syllabi if u not in dirty_urls and u not in failed_syl_urls
@@ -666,6 +775,66 @@ def _build_catalog_descriptions(
     return result
 
 
+async def _get_catalog_hop(
+    client: httpx.AsyncClient,
+    current_url: str,
+    pinned_ips: list[str],
+    *,
+    resolve_dns: bool,
+) -> httpx.Response:
+    """Execute one catalog GET hop pinned to validated IPs with ConnectError fallback."""
+    targets: list[str | None] = list(pinned_ips) if (resolve_dns and pinned_ips) else [None]
+    for idx, pinned_ip in enumerate(targets):
+        target_url, pin_headers, extensions = _build_pinned_target(current_url, pinned_ip)
+        get_kwargs: dict[str, Any] = {"follow_redirects": False}
+        if pin_headers:
+            get_kwargs["headers"] = pin_headers
+        if extensions:
+            get_kwargs["extensions"] = extensions
+        try:
+            return await client.get(target_url, **get_kwargs)
+        except httpx.ConnectError:
+            if idx + 1 < len(targets):
+                continue
+            raise
+    raise ValueError(f"No target IP available for {current_url}")
+
+
+async def _fetch_catalog_text(
+    client: httpx.AsyncClient,
+    url: str,
+    sem: asyncio.Semaphore,
+    *,
+    resolve_dns: bool,
+) -> str | None:
+    """Fetch a catalog HTML page with SSRF validation, IP pinning, and redirect limits."""
+    async with sem:
+        try:
+            current_url, pinned_ips = await resolve_and_validate_url(url, resolve_dns=resolve_dns)
+            for _ in range(MAX_EXTERNAL_REDIRECTS + 1):
+                resp = await _get_catalog_hop(
+                    client, current_url, pinned_ips, resolve_dns=resolve_dns
+                )
+                if resp.status_code in _REDIRECT_STATUS_CODES:
+                    location = resp.headers.get("location")
+                    if not location:
+                        return None
+                    next_url = urllib.parse.urljoin(current_url, location.strip())
+                    current_url, pinned_ips = await resolve_and_validate_url(
+                        next_url, resolve_dns=resolve_dns
+                    )
+                    continue
+                if resp.status_code >= 400:
+                    logger.warning("Catalog page %s returned HTTP %s", current_url, resp.status_code)
+                    return None
+                return resp.text
+            logger.warning("Catalog page %s exceeded max redirects", url)
+            return None
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Failed fetching catalog URL %s: %s", url, exc)
+            return None
+
+
 async def crawl_university_catalog(
     *,
     existing_catalog_by_code: dict[str, CatalogDescription] | None = None,
@@ -680,33 +849,14 @@ async def crawl_university_catalog(
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
-    async def _fetch_text(url: str) -> str | None:
-        async with sem:
-            try:
-                current_url = await validate_external_url(url, resolve_dns=owns_client)
-                for _ in range(MAX_EXTERNAL_REDIRECTS + 1):
-                    resp = await client.get(current_url, follow_redirects=False)
-                    if resp.status_code in _REDIRECT_STATUS_CODES:
-                        location = resp.headers.get("location")
-                        if not location:
-                            return None
-                        next_url = urllib.parse.urljoin(current_url, location.strip())
-                        current_url = await validate_external_url(next_url, resolve_dns=owns_client)
-                        continue
-                    if resp.status_code >= 400:
-                        logger.warning("Catalog page %s returned HTTP %s", current_url, resp.status_code)
-                        return None
-                    return resp.text
-                logger.warning("Catalog page %s exceeded max redirects", url)
-                return None
-            except (httpx.HTTPError, ValueError) as exc:
-                logger.warning("Failed fetching catalog URL %s: %s", url, exc)
-                return None
-
     try:
-        index_htmls = await asyncio.gather(*[_fetch_text(url) for _, url in CATALOG_INDEX_SOURCES])
+        index_htmls = await _gather_tasks_with_cleanup(
+            [_fetch_catalog_text(client, url, sem, resolve_dns=owns_client) for _, url in CATALOG_INDEX_SOURCES]
+        )
         dept_pages = _collect_dept_pages(list(index_htmls))
-        dept_htmls = await asyncio.gather(*[_fetch_text(dept_url) for _, dept_url in dept_pages])
+        dept_htmls = await _gather_tasks_with_cleanup(
+            [_fetch_catalog_text(client, dept_url, sem, resolve_dns=owns_client) for _, dept_url in dept_pages]
+        )
         merged = _merge_catalog_htmls(dept_pages, list(dept_htmls))
     finally:
         if owns_client:

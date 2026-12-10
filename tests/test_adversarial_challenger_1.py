@@ -56,23 +56,23 @@ class TestTimestampFilteringAndFeeds:
         """Test _normalize_timestamp across all valid, weird, and malformed inputs."""
         # 1. ISO-8601 with Z
         norm_z = _normalize_timestamp("2026-08-31T14:30:00Z")
-        assert norm_z == "2026-08-31T14:30:00+00:00"
+        assert norm_z == "2026-08-31T14:30:00.000000Z"
 
         # 2. ISO-8601 with lowercase z
         norm_z_lower = _normalize_timestamp("2026-08-31T14:30:00z")
-        assert norm_z_lower == "2026-08-31T14:30:00+00:00"
+        assert norm_z_lower == "2026-08-31T14:30:00.000000Z"
 
         # 3. ISO-8601 with timezone offset +03:00
         norm_offset = _normalize_timestamp("2026-08-31T17:30:00+03:00")
-        assert norm_offset == "2026-08-31T14:30:00+00:00"
+        assert norm_offset == "2026-08-31T14:30:00.000000Z"
 
         # 4. Space separated without timezone (assumed UTC)
         norm_space = _normalize_timestamp("2026-08-31 14:30:00")
-        assert norm_space == "2026-08-31T14:30:00+00:00"
+        assert norm_space == "2026-08-31T14:30:00.000000Z"
 
         # 5. Unix timestamp epoch in seconds (string integer)
         norm_epoch = _normalize_timestamp("1788186600")
-        assert norm_epoch == "2026-08-31T14:30:00+00:00"
+        assert norm_epoch == "2026-08-31T14:30:00.000000Z"
 
         # 6. Unix timestamp epoch with subseconds
         norm_epoch_float = _normalize_timestamp("1788186600.5")

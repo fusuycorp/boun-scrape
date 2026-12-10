@@ -380,6 +380,8 @@ class _TermScrapeExecutor:
                 courses = await fetch_department_schedule(self.client, self.term, dept)
                 async with self.failure_lock:
                     self.consecutive_failures = 0
+            except (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError):
+                raise
             except Exception:
                 await self.handle_failure_with_canary()
                 raise
@@ -475,21 +477,21 @@ async def scrape_term_pipeline(
     results = await asyncio.gather(
         *[executor.scrape_single_dept(d) for d in departments], return_exceptions=True
     )
-    if executor.circuit_breaker_tripped:
-        raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
 
     all_courses, failures, succeeded_departments, failed_departments = _partition_dept_results(
         departments, list(results)
     )
     _raise_fatal_failure(failures)
+    if executor.circuit_breaker_tripped:
+        raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
 
-    if failures and not executor.circuit_breaker_tripped:
+    if failures:
         failures, failed_departments = await _run_secondary_retry_sweep(
             executor, term, failures, all_courses, succeeded_departments, failed_departments
         )
+        _raise_fatal_failure(failures)
         if executor.circuit_breaker_tripped:
             raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
-        _raise_fatal_failure(failures)
 
     if failures:
         logger.warning(

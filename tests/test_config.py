@@ -136,3 +136,23 @@ class TestConfig:
         # Direct list
         s = Settings(webhook_urls=["https://direct.com/hook"])
         assert s.webhook_urls == ["https://direct.com/hook"]
+
+    def test_capture_quota_and_retention_settings(self) -> None:
+        default_cfg = Settings()
+        assert default_cfg.scraper_capture_quota is True
+        assert default_cfg.delta_retention_days == 90
+        assert default_cfg.run_retention_days == 90
+
+        with patch.dict(
+            os.environ,
+            {
+                "BOUN_CAPTURE_QUOTA": "false",
+                "BOUN_DELTA_RETENTION_DAYS": "45",
+                "BOUN_RUN_RETENTION_DAYS": "60",
+            },
+            clear=False,
+        ):
+            overridden = Settings()
+            assert overridden.scraper_capture_quota is False
+            assert overridden.delta_retention_days == 45
+            assert overridden.run_retention_days == 60

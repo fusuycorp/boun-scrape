@@ -157,9 +157,9 @@ def serve_command(
 @app.command(name="daemon")
 def daemon_command(
     interval: Annotated[
-        int,
+        int | None,
         typer.Option("--interval", "-i", help="Interval seconds between scrape runs"),
-    ] = 21600,
+    ] = None,
     cron: Annotated[
         str | None,
         typer.Option("--cron", "-c", help="Cron schedule expression (e.g. '0 */2 * * *')"),
@@ -175,6 +175,9 @@ def daemon_command(
 ) -> None:
     """Run the background scheduler daemon for periodic scraping and change feeds."""
     cfg = get_settings()
+    actual_interval = interval if interval is not None else cfg.scraper_interval_seconds
+    actual_cron = cron if cron is not None else cfg.scraper_cron
+    actual_term = term if term is not None else cfg.scraper_default_term
     actual_db = db_path or cfg.db_path
     db_mgr = DatabaseManager(actual_db)
     db_mgr.init_db()
@@ -183,19 +186,19 @@ def daemon_command(
     dispatcher = WebhookDispatcher(urls=cfg.webhook_urls, settings=cfg)
 
     scheduler = ScrapeScheduler(
-        interval_seconds=interval,
-        cron_expression=cron,
+        interval_seconds=actual_interval,
+        cron_expression=actual_cron,
         client=client,
         repository=repo,
         webhook_dispatcher=dispatcher,
         export_dir=cfg.export_dir,
-        default_term=term,
+        default_term=actual_term,
         settings=cfg,
         enable_catalog_crawl=cfg.scrape_catalog,
     )
 
     typer.secho(
-        f"Starting scheduler daemon (interval={interval}s, cron={cron}, term={term})...",
+        f"Starting scheduler daemon (interval={actual_interval}s, cron={actual_cron}, term={actual_term})...",
         fg=typer.colors.CYAN,
         bold=True,
     )

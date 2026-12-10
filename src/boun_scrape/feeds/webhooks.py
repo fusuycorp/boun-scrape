@@ -31,7 +31,7 @@ class WebhookDeliveryResult:
     error_message: str | None = None
 
 
-_NON_RETRYABLE_STATUSES = frozenset({400, 401, 403, 404, 410, 413, 422})
+_NON_RETRYABLE_STATUSES = frozenset({301, 302, 303, 307, 308, 400, 401, 403, 404, 410, 413, 422})
 MAX_WEBHOOK_DELTAS_PER_BATCH = 100
 MAX_WEBHOOK_BATCH_BYTES = 512 * 1024  # 512 KiB safety margin under downstream 2 MiB cap
 
@@ -65,6 +65,17 @@ def compute_hmac_signature(secret: str, payload_bytes: bytes) -> str:
     """Compute HMAC-SHA256 signature for webhook payload."""
     h = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256)
     return h.hexdigest()
+
+
+def compute_webhook_signature(
+    secret: str,
+    timestamp: str,
+    event_type: str,
+    payload_bytes: bytes,
+) -> str:
+    """Compute HMAC-SHA256 signature over '{timestamp}.{event_type}.{payload}'."""
+    signed_payload = f"{timestamp}.{event_type}.".encode("utf-8") + payload_bytes
+    return compute_hmac_signature(secret, signed_payload)
 
 
 def serialize_webhook_payload(payload: Any) -> bytes:
@@ -135,6 +146,7 @@ class WebhookDispatcher:
         self.webhook_secret = (
             webhook_secret if webhook_secret is not None else cfg.webhook_secret
         )
+        self._environment = str(getattr(cfg, "environment", "development") or "development").strip().lower()
         self.max_retries = max(1, max_retries)
         self.timeout = timeout
         self.backoff_factor = backoff_factor
@@ -180,7 +192,7 @@ class WebhookDispatcher:
                     headers=headers,
                 )
                 last_status_code = response.status_code
-                if response.status_code < 400:
+                if 200 <= response.status_code < 300:
                     self._consecutive_failures[url] = 0
                     self._cooldown_until.pop(url, None)
                     return WebhookDeliveryResult(
@@ -240,17 +252,32 @@ class WebhookDispatcher:
             return []
 
         payload_bytes = serialize_webhook_payload(payload)
+        timestamp = datetime.now(timezone.utc).isoformat()
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "User-Agent": "boun-scrape-webhook-dispatcher/0.2.0",
             "X-Boun-Event": event_type,
-            "X-Boun-Timestamp": datetime.now(timezone.utc).isoformat(),
+            "X-Boun-Timestamp": timestamp,
         }
 
         if self.webhook_secret:
-            sig = compute_hmac_signature(self.webhook_secret, payload_bytes)
+            sig = compute_webhook_signature(self.webhook_secret, timestamp, event_type, payload_bytes)
             headers["X-Boun-Signature"] = f"sha256={sig}"
+        elif self._environment == "production":
+            logger.error(
+                "Refusing to dispatch webhook(s) to %d URL(s) in production without WEBHOOK_SECRET configured.",
+                len(self.urls),
+            )
+            return [
+                WebhookDeliveryResult(
+                    url=url,
+                    success=False,
+                    attempts=0,
+                    error_message="WEBHOOK_SECRET is required in production",
+                )
+                for url in self.urls
+            ]
         else:
             logger.warning(
                 "Dispatching webhook(s) to %d URL(s) without WEBHOOK_SECRET set — "

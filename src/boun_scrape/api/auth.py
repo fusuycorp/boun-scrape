@@ -6,11 +6,14 @@ import json
 import bcrypt
 from datetime import datetime, timedelta, timezone
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from boun_scrape.config import Settings, get_settings
 
 JWT_ALG = "HS256"
+ADMIN_COOKIE_NAME = "boun_admin_token"
+_UNSAFE_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
@@ -82,22 +85,84 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         # password_hash is not a valid bcrypt hash
         return False
 
+def _normalize_origin(url_value: str | None) -> str | None:
+    if not url_value:
+        return None
+    cleaned = url_value.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return None
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    if not scheme or not netloc:
+        return None
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    return f"{scheme}://{netloc}"
+
+
+def _expected_request_origin(request: Request) -> str | None:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = proto or request.url.scheme.lower()
+    host = (
+        (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        or request.headers.get("host")
+        or request.url.netloc
+    )
+    return _normalize_origin(f"{scheme}://{host}")
+
+
+def _enforce_same_origin_for_cookie(request: Request) -> None:
+    expected = _expected_request_origin(request)
+    origin_hdr = request.headers.get("origin")
+    if origin_hdr is not None:
+        if not expected or _normalize_origin(origin_hdr) != expected:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin cookie request forbidden",
+            )
+        return
+
+    referer_hdr = request.headers.get("referer")
+    if referer_hdr is not None:
+        if not expected or _normalize_origin(referer_hdr) != expected:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin cookie request forbidden",
+            )
+        return
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Origin or Referer header required for cookie-authenticated unsafe request",
+    )
+
+
 async def get_current_user(
     request: Request,
     token: Optional[str] = Depends(oauth2_scheme),
 ) -> str:
     settings: Settings = request.app.state.settings if hasattr(request, "app") and hasattr(request.app.state, "settings") and request.app.state.settings is not None else get_settings()
-    if not token:
+    using_cookie = False
+    auth_token = token
+    if not auth_token:
+        auth_token = request.cookies.get(ADMIN_COOKIE_NAME)
+        using_cookie = bool(auth_token)
+    if not auth_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    payload = verify_jwt_token(token, settings.jwt_secret_key)
+    payload = verify_jwt_token(auth_token, settings.jwt_secret_key)
     if not payload or not payload.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired authentication token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if using_cookie and request.method.upper() in _UNSAFE_HTTP_METHODS:
+        _enforce_same_origin_for_cookie(request)
     return payload["sub"]

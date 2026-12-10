@@ -345,6 +345,28 @@ class TestScraperClient:
             assert client.cookies.get("session_id") == "fresh456"
             assert client.cookies.get("new_key") == "value789"
 
+    @pytest.mark.asyncio
+    async def test_reload_cookies_clears_stale_cookies(self, tmp_path) -> None:
+        cookie_file = tmp_path / "cookies.txt"
+        cookie_file.write_text("ASP.NET_SessionId=old; ASPSESSIONIDOLD=stale999", encoding="utf-8")
+
+        async_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r: httpx.Response(200)),
+            base_url="https://registration.bogazici.edu.tr",
+        )
+        async with BounScraperClient(
+            http_client=async_client,
+            cookies_path=str(cookie_file),
+            min_jitter=0,
+            max_jitter=0,
+        ) as client:
+            assert client.cookies.get("ASPSESSIONIDOLD") == "stale999"
+            cookie_file.write_text("ASP.NET_SessionId=new; ASPSESSIONIDNEW=fresh111", encoding="utf-8")
+            client.reload_cookies()
+            assert client.cookies.get("ASPSESSIONIDOLD") is None
+            assert client.cookies.get("ASPSESSIONIDNEW") == "fresh111"
+            assert client.cookies.get("ASP.NET_SessionId") == "new"
+
 
 class TestScraperFlow:
     """Tests for scraping workflows and term pipeline."""
@@ -1189,4 +1211,228 @@ class TestEnrichmentAndCatalog:
         assert not any("127.0.0.1" in u for u in ext_calls)
         assert enriched[1].syllabus_hash == ""
         assert enriched[2].syllabus_hash == ""
+
+    @pytest.mark.asyncio
+    async def test_ssrf_blocks_cgnat_and_non_global_ips(self) -> None:
+        import ipaddress
+        from unittest.mock import patch
+
+        from boun_scrape.scraper.enrichment import (
+            _is_disallowed_ip,
+            resolve_and_validate_url,
+            validate_external_url,
+        )
+
+        # CGNAT 100.64.0.0/10 and IPv4-mapped CGNAT must be rejected
+        assert _is_disallowed_ip(ipaddress.ip_address("100.64.0.1")) is True
+        assert _is_disallowed_ip(ipaddress.ip_address("::ffff:100.64.0.1")) is True
+        assert _is_disallowed_ip(ipaddress.ip_address("93.184.216.34")) is False
+
+        for bad_url in (
+            "http://100.64.0.1/tailscale.pdf",
+            "https://100.127.255.254/internal",
+            "http://198.18.0.1/bench",
+        ):
+            with pytest.raises(ValueError):
+                await validate_external_url(bad_url, resolve_dns=False)
+
+        async def _cgnat_dns(_host: str, _port: int) -> list[str]:
+            raise ValueError("Blocked DNS resolution to disallowed IP '100.64.0.1'")
+
+        with patch("boun_scrape.scraper.enrichment._resolve_and_validate_ips", side_effect=_cgnat_dns):
+            with pytest.raises(ValueError):
+                await resolve_and_validate_url("https://rebind.example.edu/syl.pdf", resolve_dns=True)
+
+    @pytest.mark.asyncio
+    async def test_ssrf_pins_validated_ips_with_fallback_and_catalog(self) -> None:
+        from unittest.mock import patch
+
+        from boun_scrape.scraper.enrichment import (
+            _stream_capped_external_response,
+            crawl_university_catalog,
+        )
+
+        # Pinning to validated IPs: first IP raises ConnectError -> falls back to second validated IP,
+        # sends Host + sni_hostname, and strips/updates Host across cross-origin redirect.
+        seen_requests: list[tuple[str, str | None, str | None, str | None]] = []
+
+        def pinned_handler(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(
+                (
+                    str(request.url),
+                    request.headers.get("host"),
+                    request.extensions.get("sni_hostname"),
+                    request.headers.get("if-none-match"),
+                )
+            )
+            if request.url.host == "93.184.216.34":
+                raise httpx.ConnectError("simulated unreachable first IP", request=request)
+            if request.url.host == "93.184.216.35":
+                return httpx.Response(302, headers={"Location": "https://cdn.other.edu/final.txt"})
+            if request.url.host == "198.51.100.7":
+                return httpx.Response(200, content=b"Pinned syllabus OK", headers={"Content-Type": "text/plain"})
+            return httpx.Response(404)
+
+        async def _fake_resolve(hostname: str, _port: int) -> list[str]:
+            if hostname == "syl.example.edu":
+                return ["93.184.216.34", "93.184.216.35"]
+            if hostname == "cdn.other.edu":
+                return ["198.51.100.7"]
+            return ["93.184.216.10"]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(pinned_handler)) as ext_http:
+            with patch("boun_scrape.scraper.enrichment._resolve_and_validate_ips", side_effect=_fake_resolve):
+                status, body, _headers = await _stream_capped_external_response(
+                    ext_http,
+                    "https://syl.example.edu/start.pdf",
+                    {"If-None-Match": '"etag-1"'},
+                    resolve_dns=True,
+                )
+
+        assert status == 200
+        assert body == b"Pinned syllabus OK"
+        assert seen_requests == [
+            ("https://93.184.216.34/start.pdf", "syl.example.edu", "syl.example.edu", '"etag-1"'),
+            ("https://93.184.216.35/start.pdf", "syl.example.edu", "syl.example.edu", '"etag-1"'),
+            ("https://198.51.100.7/final.txt", "cdn.other.edu", "cdn.other.edu", None),
+        ]
+
+        catalog_seen: list[tuple[str, str | None, str | None]] = []
+
+        def catalog_handler(request: httpx.Request) -> httpx.Response:
+            catalog_seen.append(
+                (str(request.url), request.headers.get("host"), request.extensions.get("sni_hostname"))
+            )
+            return httpx.Response(200, text="<html></html>")
+
+        owned_mock_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(catalog_handler), follow_redirects=False
+        )
+        with (
+            patch("boun_scrape.scraper.enrichment._resolve_and_validate_ips", side_effect=_fake_resolve),
+            patch("boun_scrape.scraper.enrichment.httpx.AsyncClient", return_value=owned_mock_client),
+        ):
+            await crawl_university_catalog(concurrency=2)
+
+        assert catalog_seen
+        assert all(
+            url.startswith("https://93.184.216.10/") and host == "bogazici.edu.tr" and sni == "bogazici.edu.tr"
+            for url, host, sni in catalog_seen
+        )
+
+    @pytest.mark.asyncio
+    async def test_pypdf_dependency_error_and_gather_task_cleanup(self) -> None:
+        from unittest.mock import patch
+
+        from pypdf.errors import DependencyError
+
+        from boun_scrape.domain.models import Course
+        from boun_scrape.scraper.enrichment import (
+            enrich_courses_with_descriptions_and_syllabi,
+            extract_text_from_bytes,
+        )
+
+        # DependencyError does not inherit from PdfReadError; extract_text_from_bytes must recover cleanly
+        with patch("boun_scrape.scraper.enrichment.PdfReader", side_effect=DependencyError("cryptography>=3.1")):
+            assert extract_text_from_bytes(b"%PDF-1.4 encrypted", "application/pdf", "https://ext.edu/a.pdf") == ""
+
+        # Verify sibling gather tasks are cancelled cleanly when one task raises RecaptchaBlockedError
+        def portal_handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            if "CHEM101" in url_str:
+                return httpx.Response(200, text='<a href="https://ext.edu/a.pdf">Syl</a>')
+            if "CHEM102" in url_str:
+                return httpx.Response(200, text="<html>You could not pass the reCAPTCHA check</html>")
+            return httpx.Response(404)
+
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(portal_handler),
+                base_url="https://registration.bogazici.edu.tr",
+            ) as portal_http,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200, content=b"ok"))
+            ) as ext_http,
+        ):
+            client = BounScraperClient(http_client=portal_http, min_jitter=0, max_jitter=0)
+            courses = [
+                Course(
+                    term="2026/2027-1",
+                    department="CHEM",
+                    course_code="CHEM101",
+                    section="01",
+                    course_name="Chem 101",
+                    desc_url="/scripts/schedule/coursedescription.asp?course=CHEM101",
+                ),
+                Course(
+                    term="2026/2027-1",
+                    department="CHEM",
+                    course_code="CHEM102",
+                    section="01",
+                    course_name="Chem 102",
+                    desc_url="/scripts/schedule/coursedescription.asp?course=CHEM102",
+                ),
+            ]
+            with pytest.raises(RecaptchaBlockedError):
+                await enrich_courses_with_descriptions_and_syllabi(
+                    client, courses, external_client=ext_http
+                )
+
+    @pytest.mark.asyncio
+    async def test_scrape_term_pipeline_does_not_mask_auth_or_captcha_with_canary(self) -> None:
+        from unittest.mock import patch
+
+        from boun_scrape.scraper.client import SessionExpiredError
+        from boun_scrape.scraper.flow import scrape_term_pipeline
+
+        depts = [
+            Department(code="CMPE", name="Computer Eng", bolum="CMPE"),
+            Department(code="MATH", name="Math", bolum="MATH"),
+            Department(code="PHYS", name="Physics", bolum="PHYS"),
+        ]
+
+        canary_status = 200
+
+        def canary_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(canary_status, text="x" * 128)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(canary_handler),
+            base_url="https://registration.bogazici.edu.tr",
+        ) as async_client:
+            client = BounScraperClient(http_client=async_client, min_jitter=0, max_jitter=0, max_retries=0)
+
+            # Case 1: RecaptchaBlockedError across all depts + failing root canary -> raises RecaptchaBlockedError
+            canary_status = 503
+            with patch(
+                "boun_scrape.scraper.flow.fetch_department_schedule",
+                side_effect=RecaptchaBlockedError("captcha blocked"),
+            ):
+                with pytest.raises(RecaptchaBlockedError):
+                    await scrape_term_pipeline(client, "2026/2027-1", cached_departments=depts)
+
+            # Case 2: Transient 502 on primary pass (canary OK so retry sweep runs), then in retry sweep
+            # MATH trips canary (503) while CMPE raises SessionExpiredError -> still raises SessionExpiredError
+            canary_status = 200
+            call_counts: dict[str, int] = {}
+
+            async def flaky_then_expired(_client, _term, dept: Department):
+                nonlocal canary_status
+                call_counts[dept.code] = call_counts.get(dept.code, 0) + 1
+                if dept.code == "PHYS":
+                    return []
+                if dept.code == "CMPE" and call_counts[dept.code] == 1:
+                    raise BounHttpError("transient 502", status_code=502)
+                if dept.code == "CMPE" and call_counts[dept.code] >= 2:
+                    raise SessionExpiredError("session expired on retry")
+                if call_counts[dept.code] >= 2:
+                    canary_status = 503
+                raise BounHttpError("transient 502", status_code=502)
+
+            with (
+                patch("boun_scrape.scraper.flow.fetch_department_schedule", side_effect=flaky_then_expired),
+                patch("boun_scrape.scraper.flow.asyncio.sleep", return_value=None),
+            ):
+                with pytest.raises(SessionExpiredError):
+                    await scrape_term_pipeline(client, "2026/2027-1", cached_departments=depts)
 

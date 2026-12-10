@@ -145,17 +145,31 @@ export default function LogsView() {
     handleRefresh();
   }, [fetchTerms, handleRefresh]);
 
-  // Polling Interval (every 2s for active logs/runs)
+  // Polling Interval (every 5s for active logs/runs, paused when tab is hidden)
   useEffect(() => {
     if (!pollingActive) return;
-    const interval = setInterval(() => {
+
+    const pollIfVisible = () => {
+      if (document.hidden) return;
       fetchLogs();
       fetchStatus();
       if (activeTab === 'history') {
         fetchRuns();
       }
-    }, 2000);
-    return () => clearInterval(interval);
+    };
+
+    const interval = setInterval(pollIfVisible, 5000);
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        pollIfVisible();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
   }, [pollingActive, activeTab, fetchLogs, fetchStatus, fetchRuns]);
 
   // Auto-scroll terminal when new logs arrive

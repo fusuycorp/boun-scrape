@@ -157,6 +157,34 @@ class TestCliApp:
                 assert call_kwargs["default_term"] == "2024/2025-1"
                 mock_asyncio_run.assert_called_once()
 
+    def test_daemon_command_uses_settings_defaults_when_flags_omitted(self, temp_db: str) -> None:
+        from boun_scrape.config import Settings
+
+        custom_cfg = Settings(
+            db_path=temp_db,
+            scraper_interval_seconds=900,
+            scraper_cron="15 * * * *",
+            scraper_default_term="2026/2027-1",
+        )
+        with (
+            patch("boun_scrape.cli.app.get_settings", return_value=custom_cfg),
+            patch("boun_scrape.cli.app.ScrapeScheduler") as mock_sched_cls,
+        ):
+            instance = mock_sched_cls.return_value
+            instance.start = MagicMock()
+            instance.aclose = AsyncMock()
+
+            def _close_coro(coro: Any) -> None:
+                coro.close()
+
+            with patch("boun_scrape.cli.app.asyncio.run", side_effect=_close_coro):
+                result = runner.invoke(app, ["daemon"])
+                assert result.exit_code == 0
+                call_kwargs = mock_sched_cls.call_args.kwargs
+                assert call_kwargs["interval_seconds"] == 900
+                assert call_kwargs["cron_expression"] == "15 * * * *"
+                assert call_kwargs["default_term"] == "2026/2027-1"
+
     def test_export_command_all_success(self, temp_db: str, tmp_path: Path) -> None:
         out_dir = tmp_path / "exports"
         result = runner.invoke(

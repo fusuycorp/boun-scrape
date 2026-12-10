@@ -21,6 +21,14 @@ class DayOfWeek(StrEnum):
     TBA = "TBA"
 
 
+class SessionType(StrEnum):
+    """Explicit session kind for a course timeslot."""
+
+    CLASS = "class"
+    PS = "ps"
+    LAB = "lab"
+
+
 class QuotaStatus(StrEnum):
     """Course quota availability status."""
 
@@ -94,8 +102,16 @@ class CourseSlot:
     day: str
     hour: str
     room: str
+    session_type: SessionType = SessionType.CLASS
+    slot_order: int = 0
     slot_title: str | None = None
     instructor: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.session_type, SessionType):
+            raw = str(self.session_type or "").strip().lower()
+            self.session_type = SessionType(raw) if raw in ("class", "ps", "lab") else SessionType.CLASS
+        self.slot_order = int(self.slot_order)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -243,10 +259,17 @@ class ScrapeRunSummary:
 
 def course_slot_to_dict(slot: CourseSlot) -> dict[str, Any]:
     """Serialize CourseSlot to a deterministic dictionary."""
+    session_val = (
+        slot.session_type.value
+        if isinstance(slot.session_type, SessionType)
+        else str(slot.session_type or SessionType.CLASS.value)
+    )
     return {
         "day": slot.day,
         "hour": slot.hour,
         "room": slot.room,
+        "session_type": session_val,
+        "slot_order": int(slot.slot_order),
         "slot_title": slot.slot_title or "",
         "instructor": slot.instructor or "",
     }
@@ -263,16 +286,24 @@ _DAY_SORT_ORDER: dict[str, int] = {
     "TBA": 7,
 }
 
+_SESSION_TYPE_SORT_ORDER: dict[str, int] = {
+    SessionType.CLASS.value: 0,
+    SessionType.PS.value: 1,
+    SessionType.LAB.value: 2,
+}
 
-def _slot_sort_key(slot: dict[str, Any]) -> tuple[int, str, int, str, str, str, str]:
+
+def _slot_sort_key(slot: dict[str, Any]) -> tuple[int, str, int, str, int, str, str, str]:
     day = str(slot.get("day") or "")
     hour = str(slot.get("hour") or "")
     hour_num = int(hour) if hour.isdigit() else 999
+    session_type = str(slot.get("session_type") or SessionType.CLASS.value)
     return (
         _DAY_SORT_ORDER.get(day, 99),
         day,
         hour_num,
         hour,
+        _SESSION_TYPE_SORT_ORDER.get(session_type, 99),
         str(slot.get("slot_title") or ""),
         str(slot.get("room") or ""),
         str(slot.get("instructor") or ""),
@@ -311,8 +342,12 @@ def course_to_dict(course: Course) -> dict[str, Any]:
 
 
 def compute_course_hash(course: Course) -> str:
-    """Compute a deterministic SHA-256 hash for a course and its slots."""
+    """Compute a deterministic SHA-256 hash for a course and its slots (order-invariant)."""
     data = course_to_dict(course)
+    data["slots"] = [
+        {k: v for k, v in slot.items() if k != "slot_order"}
+        for slot in data["slots"]
+    ]
     canonical_json = json.dumps(data, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 

@@ -156,6 +156,60 @@ class TestClientIp:
         request = Request(scope)
         assert _get_client_ip(request) == "unknown"
 
+    def test_rfc1918_docker_proxy_stripped_from_xff(self) -> None:
+        from fastapi import Request
+        from boun_scrape.api.rate_limit import _get_client_ip
+
+        scope = {
+            "type": "http",
+            "headers": [
+                (b"x-forwarded-for", b"203.0.113.42, 10.0.0.2, 172.18.0.5"),
+                (b"x-real-ip", b"198.51.100.99"),
+            ],
+            "client": ("172.18.0.5", 44321),
+        }
+        request = Request(scope)
+        assert _get_client_ip(request) == "203.0.113.42"
+
+    def test_trusted_proxy_falls_back_to_x_real_ip_when_xff_absent(self) -> None:
+        from fastapi import Request
+        from boun_scrape.api.rate_limit import _get_client_ip
+
+        scope = {
+            "type": "http",
+            "headers": [(b"x-real-ip", b"198.51.100.77")],
+            "client": ("172.18.0.5", 44321),
+        }
+        request = Request(scope)
+        assert _get_client_ip(request) == "198.51.100.77"
+
+    def test_untrusted_proxy_ignores_x_real_ip(self) -> None:
+        from fastapi import Request
+        from boun_scrape.api.rate_limit import _get_client_ip
+
+        scope = {
+            "type": "http",
+            "headers": [(b"x-real-ip", b"203.0.113.1")],
+            "client": ("198.51.100.25", 12345),
+        }
+        request = Request(scope)
+        assert _get_client_ip(request) == "198.51.100.25"
+
+    def test_custom_boun_trusted_proxies_cidr_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from fastapi import Request
+        from boun_scrape.api.rate_limit import _get_client_ip
+
+        monkeypatch.setenv("BOUN_TRUSTED_PROXIES", "198.51.100.0/24,localhost")
+        scope = {
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"203.0.113.9, 198.51.100.5")],
+            "client": ("198.51.100.5", 12345),
+        }
+        request = Request(scope)
+        assert _get_client_ip(request) == "203.0.113.9"
+
 
 class TestRateLimiter:
     def test_cleanup_empty_hits(self) -> None:

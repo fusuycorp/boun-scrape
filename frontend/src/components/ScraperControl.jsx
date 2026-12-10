@@ -121,17 +121,22 @@ export default function ScraperControl() {
 
   useEffect(() => {
     let timerId = null;
+    let cancelled = false;
 
     const poll = async () => {
-      if (document.hidden) return;
+      if (cancelled || document.hidden) return;
       await pollScraper();
     };
 
     const scheduleNext = () => {
+      if (cancelled) return;
       const intervalMs = isRunning ? 1500 : 8000;
       timerId = setTimeout(async () => {
+        if (cancelled) return;
         await poll();
-        scheduleNext();
+        if (!cancelled) {
+          scheduleNext();
+        }
       }, intervalMs);
     };
 
@@ -139,7 +144,7 @@ export default function ScraperControl() {
     scheduleNext();
 
     const handleVisibilityChange = () => {
-      if (!document.hidden) {
+      if (!cancelled && !document.hidden) {
         poll();
       }
     };
@@ -147,6 +152,7 @@ export default function ScraperControl() {
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      cancelled = true;
       if (timerId) clearTimeout(timerId);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
@@ -230,7 +236,7 @@ export default function ScraperControl() {
 
       const res = await api.updateScheduleConfig({
         interval_seconds: finalInterval,
-        cron_expression: cronExpression.trim() || null,
+        cron_expression: cronExpression.trim(),
         default_term: defaultScheduleTerm.trim() || null,
       });
       setScheduleConfig(res);

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from boun_scrape.domain.events import ChangeType, CourseDeltaEvent
-from boun_scrape.domain.models import CatalogDescription, Course, CourseSlot, CourseSyllabus
+from boun_scrape.domain.models import CatalogDescription, Course, CourseSlot, CourseSyllabus, SessionType
 from boun_scrape.pipeline.exporter import (
     CSV_FIELDNAMES,
     export_corpus_json,
@@ -511,6 +511,57 @@ class TestExportAllTerms:
             cat_count = conn.execute("SELECT COUNT(*) FROM course_catalog_descriptions").fetchone()[0]
             assert syl_count == 1
             assert cat_count == 1
+        finally:
+            conn.close()
+
+    def test_mis251_exports_include_session_type_and_slot_order(self, tmp_path: Path) -> None:
+        mis = Course(
+            term="2026/2027-1",
+            department="MIS",
+            course_code="MIS 251",
+            section="01",
+            course_name="INFORMATION TECHNOLOGY INFRASTRUCTURES",
+            instructor="BİLGİN METİN",
+            slots=[
+                CourseSlot(day="T", hour="8", room="NH 103", session_type=SessionType.CLASS, slot_order=0, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="Th", hour="7", room="HD 301", session_type=SessionType.CLASS, slot_order=1, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="Th", hour="8", room="HD 301", session_type=SessionType.CLASS, slot_order=2, slot_title="INFORMATION TECHNOLOGY INFRASTRUCTURES"),
+                CourseSlot(day="T", hour="7", room="BM B4", session_type=SessionType.PS, slot_order=3, slot_title="P.S."),
+            ],
+        )
+        results = generate_all_exports(term="2026/2027-1", courses=[mis], output_dir=tmp_path)
+
+        json_data = json.loads(results["json"].read_text(encoding="utf-8"))
+        assert {(s["day"], s["hour"], s["room"], s["session_type"], s["slot_order"]) for s in json_data[0]["slots"]} == {
+            ("T", "8", "NH 103", "class", 0),
+            ("Th", "7", "HD 301", "class", 1),
+            ("Th", "8", "HD 301", "class", 2),
+            ("T", "7", "BM B4", "ps", 3),
+        }
+
+        corpus_data = json.loads(results["corpus"].read_text(encoding="utf-8"))
+        assert any(s["session_type"] == "ps" and s["room"] == "BM B4" and s["slot_order"] == 3 for s in corpus_data[0]["slots"])
+
+        with open(results["csv"], encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        assert [(r["room"], r["session_type"], r["slot_order"]) for r in rows] == [
+            ("NH 103", "class", "0"),
+            ("HD 301", "class", "1"),
+            ("HD 301", "class", "2"),
+            ("BM B4", "ps", "3"),
+        ]
+
+        conn = sqlite3.connect(str(results["sqlite"]))
+        try:
+            db_rows = conn.execute(
+                "SELECT day, hour, room, session_type, slot_order FROM course_slots ORDER BY slot_order ASC"
+            ).fetchall()
+            assert db_rows == [
+                ("T", "8", "NH 103", "class", 0),
+                ("Th", "7", "HD 301", "class", 1),
+                ("Th", "8", "HD 301", "class", 2),
+                ("T", "7", "BM B4", "ps", 3),
+            ]
         finally:
             conn.close()
 

@@ -16,6 +16,7 @@ from boun_scrape.domain.models import (
     QuotaSnapshot,
     RunStatus,
     ScrapeRunSummary,
+    SessionType,
 )
 
 T = TypeVar("T")
@@ -29,6 +30,8 @@ class CourseSlotDTO(BaseModel):
     day: str
     hour: str
     room: str
+    session_type: SessionType = SessionType.CLASS
+    slot_order: int = 0
     slot_title: str | None = None
     instructor: str | None = None
 
@@ -312,7 +315,7 @@ class ScheduleConfigRequest(BaseModel):
             return None
         trimmed = v.strip()
         if not trimmed:
-            return None
+            return ""
         if not croniter.croniter.is_valid(trimmed):
             raise ValueError(f"Invalid cron expression: '{trimmed}'")
         return trimmed
@@ -364,6 +367,8 @@ def course_slot_to_dto(slot: CourseSlot) -> CourseSlotDTO:
         day=slot.day,
         hour=slot.hour,
         room=slot.room,
+        session_type=slot.session_type,
+        slot_order=slot.slot_order,
         slot_title=slot.slot_title,
         instructor=slot.instructor,
     )
