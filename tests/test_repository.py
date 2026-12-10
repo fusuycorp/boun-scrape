@@ -1301,11 +1301,13 @@ class TestRepository:
                 "ORDER BY created_at ASC, id ASC LIMIT 10",
                 ("2026/2027-1", "2026-08-31T12:00:00.000000Z", delta_rows[0]["id"]),
             ).fetchall()
+            plan_details = [str(tuple(r)) for r in plan_deltas]
             assert any(
-                "SEARCH course_deltas USING INDEX" in str(tuple(r))
-                and "(created_at,rowid)>(?,?)" in str(tuple(r))
-                for r in plan_deltas
-            )
+                "SEARCH course_deltas USING INDEX idx_course_deltas_term_created" in detail
+                and ("(created_at,rowid)>(?,?)" in detail or "created_at>?" in detail)
+                for detail in plan_details
+            ), f"Unexpected query plan: {plan_details}"
+            assert not any("SCAN course_deltas" in detail or "TEMP B-TREE" in detail for detail in plan_details)
 
         # 2. Row-value keyset seeking tie-breaks identical timestamps via id
         page2_deltas = repo.get_deltas(
