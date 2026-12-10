@@ -44,7 +44,7 @@ USER 10001:10001
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=20s --timeout=5s --retries=3 --start-period=10s \
+HEALTHCHECK --interval=20s --timeout=5s --retries=3 --start-period=60s \
     CMD python3 -c 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/")' || exit 1
 
 CMD ["uvicorn", "boun_scrape.api.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

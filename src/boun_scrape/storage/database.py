@@ -292,6 +292,7 @@ class DatabaseManager:
             WHERE (s.session_type IS NULL OR s.session_type = '' OR s.session_type = 'class')
               AND s.slot_title IS NOT NULL
               AND trim(s.slot_title) != ''
+              AND length(trim(s.slot_title)) <= 32
             """
         ).fetchall()
         updates: list[tuple[str, int]] = []
@@ -325,8 +326,9 @@ class DatabaseManager:
                 JOIN legacy_courses AS lc ON lc.course_id = s.course_id
             )
             UPDATE course_slots
-            SET slot_order = (SELECT seq FROM numbered WHERE numbered.slot_id = course_slots.id)
-            WHERE id IN (SELECT slot_id FROM numbered)
+            SET slot_order = numbered.seq
+            FROM numbered
+            WHERE course_slots.id = numbered.slot_id
             """
         )
 
