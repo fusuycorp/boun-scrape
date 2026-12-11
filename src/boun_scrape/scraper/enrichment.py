@@ -9,6 +9,8 @@ import logging
 import re
 import socket
 import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -177,8 +179,33 @@ def _resolve_url(base_url: str, raw_url: str) -> str:
 
 def _normalize_text(raw_text: str) -> str:
     """Normalize extracted text lines cleanly for search indexing and storage."""
-    lines = [" ".join(line.split()) for line in (raw_text or "").splitlines()]
+    cleaned = (raw_text or "").replace("\x00", "")
+    lines = [" ".join(line.split()) for line in cleaned.splitlines()]
     return "\n".join(line for line in lines if line).strip()
+
+
+def _extract_docx_text(raw_bytes: bytes, url: str = "") -> str:
+    """Extract plain text paragraphs from an OOXML .docx ZIP archive safely."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            if "word/document.xml" not in zf.namelist():
+                return ""
+            xml_bytes = zf.read("word/document.xml")
+        root = ET.fromstring(xml_bytes)
+        paragraphs: list[str] = []
+        for para in root.iter():
+            if para.tag.endswith("}p") or para.tag == "p":
+                runs = [
+                    elem.text
+                    for elem in para.iter()
+                    if (elem.tag.endswith("}t") or elem.tag == "t") and elem.text
+                ]
+                if runs:
+                    paragraphs.append("".join(runs))
+        return _normalize_text("\n".join(paragraphs))
+    except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OSError) as exc:
+        logger.warning("Failed to extract text from DOCX %s: %s", url or "<bytes>", exc)
+        return ""
 
 
 def _decode_html_bytes(raw_bytes: bytes) -> str:
@@ -191,31 +218,41 @@ def _decode_html_bytes(raw_bytes: bytes) -> str:
     return raw_bytes.decode("utf-8", errors="replace")
 
 
+def _extract_pdf_text(raw_bytes: bytes, url: str = "") -> str:
+    try:
+        reader = PdfReader(io.BytesIO(raw_bytes))
+        pages_text = [(page.extract_text() or "") for page in reader.pages]
+        return _normalize_text("\n".join(pages_text))
+    except (PdfReadError, DependencyError, ValueError, TypeError, OSError, KeyError) as exc:
+        logger.warning("Failed to extract text from PDF %s: %s", url or "<bytes>", exc)
+        return ""
+    except Exception as exc:
+        logger.warning("Unexpected error extracting text from PDF %s: %s", url or "<bytes>", exc)
+        return ""
+
+
 def extract_text_from_bytes(
     raw_bytes: bytes, content_type: str = "", url: str = ""
 ) -> str:
-    """Extract searchable plain text from PDF, HTML, or plain-text payloads."""
+    """Extract searchable plain text from PDF, DOCX, HTML, or plain-text payloads."""
     if not raw_bytes:
         return ""
 
     ctype = (content_type or "").lower()
     url_lower = (url or "").lower()
 
+    if "pdf" in ctype or url_lower.endswith(".pdf") or raw_bytes[:5] == b"%PDF-":
+        return _extract_pdf_text(raw_bytes, url)
+
     if (
-        "pdf" in ctype
-        or url_lower.endswith(".pdf")
-        or raw_bytes[:5] == b"%PDF-"
+        url_lower.endswith(".docx")
+        or "wordprocessingml" in ctype
+        or raw_bytes[:4] == b"PK\x03\x04"
     ):
-        try:
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            pages_text = [(page.extract_text() or "") for page in reader.pages]
-            return _normalize_text("\n".join(pages_text))
-        except (PdfReadError, DependencyError, ValueError, TypeError, OSError, KeyError) as exc:
-            logger.warning("Failed to extract text from PDF %s: %s", url or "<bytes>", exc)
-            return ""
-        except Exception as exc:
-            logger.warning("Unexpected error extracting text from PDF %s: %s", url or "<bytes>", exc)
-            return ""
+        return _extract_docx_text(raw_bytes, url)
+
+    if raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" or "msword" in ctype:
+        return ""
 
     if "html" in ctype or url_lower.endswith((".htm", ".html", ".asp", ".aspx")):
         try:
@@ -228,7 +265,7 @@ def extract_text_from_bytes(
             logger.warning("Failed to extract text from HTML %s: %s", url or "<bytes>", exc)
             return ""
 
-    if ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
+    if ctype.startswith("text/") or ctype in ("application/json", "application/xml", "text/xml"):
         return _normalize_text(_decode_html_bytes(raw_bytes))
 
     return ""
