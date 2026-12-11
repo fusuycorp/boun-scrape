@@ -220,6 +220,16 @@ def _extract_delimited_cell(tds: list[Tag], col_idx: int | None, br_replacement:
 
 
 _WINDOW_OPEN_RE = re.compile(r"""window\.open\(\s*["']([^"']+)["']""", re.IGNORECASE)
+_BARE_SECTION_ENTITY_RE = re.compile(r"&(section=)", re.IGNORECASE)
+_CORRUPTED_SECTION_RE = re.compile(r"(?:\u00a7|%c2%a7|%a7)ion=", re.IGNORECASE)
+
+
+def normalize_desc_url(url: str | None) -> str:
+    """Repair HTML5 legacy-entity corruption (`&section=` -> `§ion=`) in OBIKAS desc URLs."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    return _CORRUPTED_SECTION_RE.sub("&section=", cleaned)
 
 
 def _extract_desc_url(tds: list[Tag], col_idx: int | None) -> str:
@@ -231,10 +241,10 @@ def _extract_desc_url(tds: list[Tag], col_idx: int | None) -> str:
         onclick = str(a.get("onclick") or "")
         match = _WINDOW_OPEN_RE.search(onclick)
         if match:
-            return match.group(1).strip()
+            return normalize_desc_url(match.group(1))
         href = str(a.get("href") or "").strip()
         if href and href != "#" and not href.lower().startswith("javascript:"):
-            return href
+            return normalize_desc_url(href)
     return ""
 
 
@@ -265,7 +275,8 @@ def parse_schedules_from_html(
     if not html:
         return []
 
-    soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("tr"))
+    safe_html = _BARE_SECTION_ENTITY_RE.sub(r"&amp;\1", html)
+    soup = BeautifulSoup(safe_html, "html.parser", parse_only=SoupStrainer("tr"))
     courses: list[Course] = []
     courses_by_key: dict[tuple[str, str], Course] = {}
     last_key: tuple[str, str] | None = None
@@ -424,7 +435,8 @@ def parse_quota_from_html(html: str) -> list[QuotaRecord]:
     if not html:
         return []
 
-    soup = BeautifulSoup(html, "html.parser", parse_only=SoupStrainer("tr"))
+    safe_html = _BARE_SECTION_ENTITY_RE.sub(r"&amp;\1", html)
+    soup = BeautifulSoup(safe_html, "html.parser", parse_only=SoupStrainer("tr"))
     rows = soup.find_all("tr", class_=["schtd", "schtd2"])
     if not rows:
         return []

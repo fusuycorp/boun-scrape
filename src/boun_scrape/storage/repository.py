@@ -185,28 +185,55 @@ class CourseRepository:
         self.db = db
 
     def _conn_save_departments(
-        self, conn: sqlite3.Connection, term: str, depts: list[Department]
+        self,
+        conn: sqlite3.Connection,
+        term: str,
+        depts: list[Department],
+        *,
+        discovery_source: str = "live",
+        replace_fallback: bool = False,
     ) -> None:
         if not depts:
             return
+        rows = [
+            (d.code, d.name, term, (d.bolum or d.url or "").strip(), discovery_source)
+            for d in depts
+        ]
         conn.executemany(
             """
-            INSERT INTO departments (code, name, term, url_bolum, cached_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(code, term) DO UPDATE SET
+            INSERT INTO departments (code, name, term, url_bolum, discovery_source, cached_at)
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(code, term, url_bolum) DO UPDATE SET
                 name = excluded.name,
-                url_bolum = excluded.url_bolum,
+                discovery_source = CASE
+                    WHEN excluded.discovery_source = 'live' THEN 'live'
+                    ELSE departments.discovery_source
+                END,
                 cached_at = CURRENT_TIMESTAMP
             """,
-            [(d.code, d.name, term, d.bolum or d.url) for d in depts],
+            rows,
         )
+        if replace_fallback and discovery_source == "live":
+            live_keys = {(r[0], r[3]) for r in rows}
+            stale_fallback = conn.execute(
+                "SELECT code, url_bolum FROM departments WHERE term = ? AND discovery_source = 'fallback'",
+                (term,),
+            ).fetchall()
+            for r in stale_fallback:
+                if (r["code"], r["url_bolum"]) not in live_keys:
+                    conn.execute(
+                        "DELETE FROM departments WHERE term = ? AND code = ? AND url_bolum = ? AND discovery_source = 'fallback'",
+                        (term, r["code"], r["url_bolum"]),
+                    )
 
-    def save_departments(self, term: str, depts: list[Department]) -> None:
+    def save_departments(
+        self, term: str, depts: list[Department], *, discovery_source: str = "live"
+    ) -> None:
         """Upsert departments for a specific academic term."""
         if not depts:
             return
         with self.db.transaction() as conn:
-            self._conn_save_departments(conn, term, depts)
+            self._conn_save_departments(conn, term, depts, discovery_source=discovery_source)
 
     def _upsert_course_row(self, conn: sqlite3.Connection, course: Course) -> int | None:
         """Insert or update a course row, populate course.id, and replace its slots."""
@@ -346,6 +373,7 @@ class CourseRepository:
         courses: list[Course],
         scraped_departments: list[str] | None = None,
         is_active: bool | None = None,
+        dept_bolum_counts: dict[tuple[str, str], int] | None = None,
     ) -> int:
         if is_active is None:
             is_active = self.is_active_term(term)
@@ -372,7 +400,22 @@ class CourseRepository:
         for c in merged_courses:
             dept_counts[c.department] = dept_counts.get(c.department, 0) + 1
 
-        for dept_code in depts_to_update:
+        updated_by_bolum: set[str] = set()
+        if dept_bolum_counts:
+            for (dept_code, url_bolum), count in dept_bolum_counts.items():
+                if dept_code in depts_to_update:
+                    self._conn_update_department_scrape_status(
+                        conn,
+                        term=term,
+                        code=dept_code,
+                        course_count=count,
+                        status=DepartmentStatus.COMPLETED,
+                        error=None,
+                        url_bolum=url_bolum,
+                    )
+                    updated_by_bolum.add(dept_code)
+
+        for dept_code in depts_to_update - updated_by_bolum:
             self._conn_update_department_scrape_status(
                 conn,
                 term=term,
@@ -500,24 +543,26 @@ class CourseRepository:
             slots = [_row_to_slot(s) for s in slot_rows]
             return _row_to_course(row, slots)
 
-    def get_departments(self, term: str | None = None) -> list[Department]:
-        """Fetch departments, optionally filtered by term."""
+    def get_departments(self, term: str | None = None, *, live_only: bool = False) -> list[Department]:
+        """Fetch departments, optionally filtered by term and live discovery source."""
         with self.db.connection() as conn:
+            source_clause = " AND discovery_source = 'live'" if live_only else ""
             if term:
                 rows = conn.execute(
-                    "SELECT code, name, term, url_bolum FROM departments WHERE term = ? ORDER BY code ASC",
+                    f"SELECT code, name, term, url_bolum FROM departments WHERE term = ?{source_clause} ORDER BY code ASC, url_bolum ASC",
                     (term,),
                 ).fetchall()
             else:
+                where_clause = "WHERE discovery_source = 'live'" if live_only else ""
                 rows = conn.execute(
-                    "SELECT DISTINCT code, name, url_bolum FROM departments ORDER BY code ASC"
+                    f"SELECT DISTINCT code, name, url_bolum FROM departments {where_clause} ORDER BY code ASC, url_bolum ASC"
                 ).fetchall()
 
             return [
                 Department(
                     code=r["code"],
                     name=r["name"],
-                    bolum=r["url_bolum"],
+                    bolum=r["url_bolum"] or None,
                 )
                 for r in rows
             ]
@@ -548,6 +593,21 @@ class CourseRepository:
                 """
             ).fetchall()
             return [r["term"] for r in rows if r["term"]]
+
+    def get_terms_with_scheduled_offerings(self) -> set[str]:
+        """Return terms that have at least one course slot with non-empty day and hour."""
+        with self.db.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT c.term
+                FROM courses c
+                JOIN course_slots s ON s.course_id = c.id
+                WHERE c.term IS NOT NULL AND c.term != ''
+                  AND s.day IS NOT NULL AND s.day != ''
+                  AND s.hour IS NOT NULL AND s.hour != ''
+                """
+            ).fetchall()
+            return {r["term"] for r in rows if r["term"]}
 
     def is_active_term(self, term: str) -> bool:
         """Check if a term is the current active/latest term.
@@ -986,30 +1046,34 @@ class CourseRepository:
         course_count: int | None = None,
         status: DepartmentStatus | str = DepartmentStatus.COMPLETED,
         error: str | None = None,
+        *,
+        url_bolum: str | None = None,
     ) -> None:
         status_str = status.value if isinstance(status, DepartmentStatus) else DepartmentStatus(str(status)).value
+        bolum_clause = " AND url_bolum = ?" if url_bolum is not None else ""
+        bolum_params = (url_bolum,) if url_bolum is not None else ()
         if course_count is not None:
             conn.execute(
-                """
+                f"""
                 UPDATE departments
                 SET last_scraped_at = CURRENT_TIMESTAMP,
                     course_count = ?,
                     last_status = ?,
                     last_error = ?
-                WHERE term = ? AND code = ?
+                WHERE term = ? AND code = ?{bolum_clause}
                 """,
-                (course_count, status_str, error, term, code),
+                (course_count, status_str, error, term, code, *bolum_params),
             )
         else:
             conn.execute(
-                """
+                f"""
                 UPDATE departments
                 SET last_scraped_at = CURRENT_TIMESTAMP,
                     last_status = ?,
                     last_error = ?
-                WHERE term = ? AND code = ?
+                WHERE term = ? AND code = ?{bolum_clause}
                 """,
-                (status_str, error, term, code),
+                (status_str, error, term, code, *bolum_params),
             )
 
     def update_department_scrape_status(
@@ -1019,6 +1083,8 @@ class CourseRepository:
         course_count: int | None = None,
         status: DepartmentStatus | str = DepartmentStatus.COMPLETED,
         error: str | None = None,
+        *,
+        url_bolum: str | None = None,
     ) -> None:
         """Update the scrape outcome and timestamp for a single department."""
         with self.db.transaction() as conn:
@@ -1029,22 +1095,30 @@ class CourseRepository:
                 course_count=course_count,
                 status=status,
                 error=error,
+                url_bolum=url_bolum,
             )
 
     def get_completed_department_codes(self, term: str) -> set[str]:
-        """Return the set of department codes that have been successfully scraped for a term."""
+        """Return department codes where all url_bolum entries have COMPLETED status for a term."""
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT code FROM departments WHERE term = ? AND last_status = ?",
+                """
+                SELECT code
+                FROM departments
+                WHERE term = ?
+                GROUP BY code
+                HAVING COUNT(*) > 0
+                   AND SUM(CASE WHEN last_status != ? THEN 1 ELSE 0 END) = 0
+                """,
                 (term, DepartmentStatus.COMPLETED.value),
             ).fetchall()
             return {row["code"] for row in rows}
 
     def get_failed_department_codes(self, term: str) -> list[str]:
-        """Return department codes in FAILED or QUARANTINED state for a term."""
+        """Return distinct department codes in FAILED or QUARANTINED state for a term."""
         with self.db.connection() as conn:
             rows = conn.execute(
-                "SELECT code FROM departments WHERE term = ? AND last_status IN (?, ?) ORDER BY code ASC",
+                "SELECT DISTINCT code FROM departments WHERE term = ? AND last_status IN (?, ?) ORDER BY code ASC",
                 (term, DepartmentStatus.FAILED.value, DepartmentStatus.QUARANTINED.value),
             ).fetchall()
             return [row["code"] for row in rows]
@@ -1214,24 +1288,26 @@ class CourseRepository:
             return self._conn_touch_syllabi_fetched_at(conn, urls, fetched_at)
 
     def get_known_departments(self) -> list[Department]:
-        """Return deduplicated historically seen departments across all terms for discovery fallback."""
+        """Return distinct historically seen (code, url_bolum) pairs across all terms for fallback."""
         with self.db.connection() as conn:
             rows = conn.execute(
                 """
-                SELECT code, MAX(name) AS name, MAX(url_bolum) AS url_bolum
+                SELECT code, MAX(name) AS name, COALESCE(url_bolum, '') AS url_bolum
                 FROM departments
                 WHERE code IS NOT NULL AND code != ''
-                GROUP BY code
-                ORDER BY code ASC
+                GROUP BY code, COALESCE(url_bolum, '')
+                ORDER BY code ASC, url_bolum ASC
                 """
             ).fetchall()
+        codes_with_bolum = {r["code"] for r in rows if r["url_bolum"]}
         return [
             Department(
                 code=r["code"],
                 name=r["name"] or r["code"],
-                bolum=r["url_bolum"],
+                bolum=r["url_bolum"] or None,
             )
             for r in rows
+            if r["url_bolum"] or r["code"] not in codes_with_bolum
         ]
 
     def get_syllabi_by_urls(
@@ -1386,11 +1462,20 @@ class CourseRepository:
         is_active: bool | None = None,
         touched_syllabus_urls: list[str] | None = None,
         touched_catalog_codes: list[str] | None = None,
+        dept_bolum_counts: dict[tuple[str, str], int] | None = None,
+        discovery_source: str = "live",
+        replace_fallback: bool = False,
     ) -> int:
         """Persist all artifacts of a single scrape cycle atomically in one transaction."""
         resolved_active = self.is_active_term(term) if is_active is None else is_active
         with self.db.transaction() as conn:
-            self._conn_save_departments(conn, term, departments)
+            self._conn_save_departments(
+                conn,
+                term,
+                departments,
+                discovery_source=discovery_source,
+                replace_fallback=replace_fallback,
+            )
             for dept_code, course_count, dept_status, err_msg in failed_statuses:
                 self._conn_update_department_scrape_status(
                     conn,
@@ -1406,6 +1491,7 @@ class CourseRepository:
                 courses=courses,
                 scraped_departments=scraped_departments,
                 is_active=resolved_active,
+                dept_bolum_counts=dept_bolum_counts,
             )
             self._conn_save_syllabi(conn, syllabi)
             if touched_syllabus_urls:

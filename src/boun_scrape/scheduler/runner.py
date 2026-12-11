@@ -3,11 +3,14 @@
 import asyncio
 import contextvars
 import logging
+import re
+from collections.abc import Sequence
 from dataclasses import asdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 import uuid
+from zoneinfo import ZoneInfo
 
 import croniter
 import httpx
@@ -49,6 +52,96 @@ logger = logging.getLogger(__name__)
 _ALL_TERMS_CYCLE_SCOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_all_terms_cycle_scope", default=False
 )
+
+_ISTANBUL_TZ = ZoneInfo("Europe/Istanbul")
+_TERM_ID_RE = re.compile(r"^(\d{4})(?:[/-](\d{4}))?-(\d)$")
+_OFFICIAL_TERM_BOUNDS: dict[str, tuple[date, date]] = {
+    "2024-2025-1": (date(2024, 9, 23), date(2024, 12, 20)),
+    "2024-2025-2": (date(2025, 2, 10), date(2025, 5, 16)),
+    "2024-2025-3": (date(2025, 6, 24), date(2025, 8, 11)),
+    "2025-2026-1": (date(2025, 9, 22), date(2025, 12, 19)),
+    "2025-2026-2": (date(2026, 2, 9), date(2026, 5, 15)),
+    "2025-2026-3": (date(2026, 6, 24), date(2026, 8, 12)),
+    "2026-2027-1": (date(2026, 9, 21), date(2026, 12, 11)),
+    "2026-2027-2": (date(2027, 1, 18), date(2027, 4, 22)),
+    "2026-2027-3": (date(2027, 6, 30), date(2027, 8, 10)),
+}
+
+
+def resolve_term_date_range(term_id: str | None) -> tuple[date, date] | None:
+    """Resolve Istanbul academic calendar `(start_date, end_date)` for a term string."""
+    if not term_id:
+        return None
+    clean = term_id.strip().replace("/", "-")
+    if clean in _OFFICIAL_TERM_BOUNDS:
+        return _OFFICIAL_TERM_BOUNDS[clean]
+
+    match = _TERM_ID_RE.fullmatch(clean)
+    if not match:
+        return None
+    start_yr = int(match.group(1))
+    second_yr = int(match.group(2)) if match.group(2) else None
+    sem = int(match.group(3))
+    cal_yr = second_yr if (second_yr is not None and sem >= 2) else start_yr
+
+    if sem == 2:
+        anchor = date(cal_yr, 2, 9)
+        monday = 9 + ((0 - anchor.weekday()) % 7)
+        return (date(cal_yr, 2, monday), date(cal_yr, 5, 15))
+    if sem == 3:
+        anchor = date(cal_yr, 6, 22)
+        monday = 22 + ((0 - anchor.weekday()) % 7)
+        return (date(cal_yr, 6, monday), date(cal_yr, 8, 12))
+    anchor = date(start_yr, 9, 18)
+    monday = 18 + ((0 - anchor.weekday()) % 7)
+    return (date(start_yr, 9, monday), date(start_yr, 12, 20))
+
+
+def select_active_term(
+    terms: Sequence[str],
+    *,
+    today: date | None = None,
+    scheduled_terms: set[str] | None = None,
+) -> str:
+    """Select the active in-session academic term (Istanbul time) from candidate terms.
+
+    Prefers an in-session term (`start <= today <= end`). During inter-semester breaks,
+    prefers the nearest upcoming term when it already has scheduled offerings (or when
+    no scheduled_terms metadata is available), otherwise retains the most recent term
+    with scheduled offerings so future stub terms (e.g. `2026/2027-3` with 4 courses)
+    are never targeted over the active offering term.
+    """
+    if not terms:
+        raise ValueError("terms must be non-empty")
+    ref_date = today or datetime.now(_ISTANBUL_TZ).date()
+    dated = [
+        (tid, bounds[0], bounds[1])
+        for tid in terms
+        if (bounds := resolve_term_date_range(tid)) is not None
+    ]
+    if not dated:
+        return terms[0]
+
+    in_session = [entry for entry in dated if entry[1] <= ref_date <= entry[2]]
+    if in_session:
+        return max(in_session, key=lambda item: item[1])[0]
+
+    upcoming = sorted(
+        (entry for entry in dated if entry[1] > ref_date),
+        key=lambda item: item[1],
+    )
+    if upcoming:
+        nearest_upcoming = upcoming[0][0]
+        if not scheduled_terms or nearest_upcoming in scheduled_terms:
+            return nearest_upcoming
+        recent_scheduled = [
+            entry for entry in dated if entry[2] < ref_date and entry[0] in scheduled_terms
+        ]
+        if recent_scheduled:
+            return max(recent_scheduled, key=lambda item: item[2])[0]
+        return nearest_upcoming
+
+    return max(dated, key=lambda item: item[2])[0]
 
 
 def _parse_utc_timestamp(raw: str | None) -> datetime | None:
@@ -265,7 +358,7 @@ class ScrapeScheduler:
     async def _resolve_target_term(
         self, requested_term: str | None
     ) -> tuple[str, dict[str, str] | None]:
-        """Resolve academic term and optionally return prefetched ASP.NET ViewState."""
+        """Resolve active academic term and optionally return prefetched ASP.NET ViewState."""
         target_term = requested_term or self.default_term
         if target_term:
             return target_term, None
@@ -276,13 +369,19 @@ class ScrapeScheduler:
             logger.warning("discover_terms failed: %s. Falling back to cached terms.", exc)
             vs_dict, discovered = {}, []
 
+        scheduled_terms = await asyncio.to_thread(
+            self.repository.get_terms_with_scheduled_offerings
+        )
+
         if discovered:
-            return discovered[0], vs_dict or None
+            selected = select_active_term(discovered, scheduled_terms=scheduled_terms)
+            return selected, vs_dict or None
 
         cached_terms = await asyncio.to_thread(self.repository.get_terms)
         if cached_terms:
-            logger.info("Using latest cached term: %s", cached_terms[0])
-            return cached_terms[0], None
+            selected = select_active_term(cached_terms, scheduled_terms=scheduled_terms)
+            logger.info("Using active cached term: %s", selected)
+            return selected, None
 
         raise ScrapeSchedulerError(
             "No academic terms discovered from portal or cached in database."
@@ -371,7 +470,9 @@ class ScrapeScheduler:
                 run_id, dept.code, completed, total, len(courses),
             )
 
-        cached_depts = await asyncio.to_thread(self.repository.get_departments, target_term)
+        cached_depts = await asyncio.to_thread(
+            self.repository.get_departments, target_term, live_only=True
+        )
         historical_depts = (
             None
             if cached_depts
@@ -488,9 +589,12 @@ class ScrapeScheduler:
         result: TermScrapeResult,
         deltas: list[CourseDeltaEvent],
         run_id: str,
+        *,
+        is_full_discovery: bool = True,
     ) -> None:
         """Persist all artifacts of a scrape cycle atomically in a single DB transaction."""
         quarantined_set = set(result.quarantined_departments)
+        failed_set = set(result.failed_departments)
         failed_statuses: list[tuple[str, int | None, DepartmentStatus, str | None]] = []
         for failed_dept in result.failed_departments:
             if failed_dept in quarantined_set:
@@ -512,10 +616,24 @@ class ScrapeScheduler:
                     )
                 )
 
+        if result.used_fallback_departments:
+            departments_to_persist = [
+                d
+                for d in result.departments
+                if result.department_course_counts.get((d.code, (d.bolum or "").strip()), 0) > 0
+                or d.code in failed_set
+            ]
+            discovery_source = "fallback"
+            replace_fallback = False
+        else:
+            departments_to_persist = result.departments
+            discovery_source = "live"
+            replace_fallback = is_full_discovery
+
         await asyncio.to_thread(
             self.repository.persist_scrape_cycle,
             term=target_term,
-            departments=result.departments,
+            departments=departments_to_persist,
             failed_statuses=failed_statuses,
             courses=result.courses,
             scraped_departments=result.succeeded_departments,
@@ -525,6 +643,9 @@ class ScrapeScheduler:
             run_id=run_id,
             touched_syllabus_urls=result.verified_syllabus_urls,
             touched_catalog_codes=result.verified_catalog_codes,
+            dept_bolum_counts=result.department_course_counts,
+            discovery_source=discovery_source,
+            replace_fallback=replace_fallback,
         )
 
     async def _capture_live_quotas_safe(
@@ -788,7 +909,15 @@ class ScrapeScheduler:
                 )
 
                 # 3. Atomic off-event-loop persistence
-                await self._persist_cycle_data(target_term, result, deltas, run_id)
+                await self._persist_cycle_data(
+                    target_term,
+                    result,
+                    deltas,
+                    run_id,
+                    is_full_discovery=(
+                        effective_target_departments is None and not skip_already_scraped
+                    ),
+                )
                 logger.info("Scrape %s: persisted courses and deltas", run_id)
 
                 # 4. Optional quota snapshot capture

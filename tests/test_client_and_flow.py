@@ -1436,3 +1436,156 @@ class TestEnrichmentAndCatalog:
                 with pytest.raises(SessionExpiredError):
                     await scrape_term_pipeline(client, "2026/2027-1", cached_departments=depts)
 
+    def test_default_known_department_codes_verified_and_multi_bolum_complete(self) -> None:
+        from boun_scrape.scraper.flow import DEFAULT_KNOWN_DEPARTMENT_CODES
+
+        pairs = set(DEFAULT_KNOWN_DEPARTMENT_CODES)
+        # Verify corrected bolums and absence of wrong historical guesses
+        assert ("AD", "MANAGEMENT") in pairs
+        assert ("AD", "ADMINISTRATION") not in pairs
+        assert ("LL", "ENGLISH LITERATURE") in pairs
+        assert ("LL", "WESTERN LANGUAGES & LITERATURES") in pairs
+        assert ("LL", "LIFELONG LEARNING") not in pairs
+        assert ("TK", "TURKISH COURSES COORDINATOR") in pairs
+        assert ("TK", "TURKISH") not in pairs
+        # Verify previously missing active departments and multi-bolum halves
+        for required_pair in (
+            ("BIO", "MOLECULAR BIOLOGY & GENETICS"),
+            ("CE", "CIVIL ENGINEERING"),
+            ("DSAI", "DATA SCIENCE AND ARTIFICIAL INTELLIGENCE"),
+            ("FILM", "FILM AND MEDIA STUDIES"),
+            ("PRSO", "UNDERGRADUATE PROGRAM IN PRESCHOOL EDUCATION"),
+            ("TKL", "TURKISH LANGUAGE & LITERATURE"),
+            ("TR", "TRANSLATION AND INTERPRETING STUDIES"),
+            ("ASIA", "ASIAN STUDIES WITH THESIS"),
+            ("BIS", "BUSINESS INFORMATION SYSTEMS (WITH THESIS)"),
+            ("CET", "EDUCATIONAL TECHNOLOGY"),
+            ("INTT", "INTERNATIONAL TRADE MANAGEMENT"),
+            ("MIR", "INTERNATIONAL RELATIONS:TURKEY,EUROPE AND THE MIDDLE EAST WITH THESIS"),
+            ("SWE", "SOFTWARE ENGINEERING WITH THESIS"),
+            ("TRM", "SUSTAINABLE TOURISM MANAGEMENT"),
+        ):
+            assert required_pair in pairs
+
+    @pytest.mark.asyncio
+    async def test_multi_bolum_pipeline_merges_both_halves_and_guards_partial_failure(self) -> None:
+        from unittest.mock import patch
+
+        from boun_scrape.domain.models import Course
+        from boun_scrape.scraper.flow import scrape_term_pipeline
+
+        ll_depts = [
+            Department(code="LL", name="WESTERN LANGUAGES & LITERATURES", bolum="WESTERN LANGUAGES & LITERATURES"),
+            Department(code="LL", name="ENGLISH LITERATURE", bolum="ENGLISH LITERATURE"),
+        ]
+
+        async def mock_both_ok(_client, term: str, dept: Department) -> list[Course]:
+            if dept.bolum == "ENGLISH LITERATURE":
+                return [Course(term=term, department="LL", course_code="EL 301", section="01", course_name="SHAKESPEARE")]
+            return [Course(term=term, department="LL", course_code="GER 202", section="01", course_name="GERMAN II")]
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, text="ok" * 100)),
+            base_url="https://registration.bogazici.edu.tr",
+        ) as async_client:
+            client = BounScraperClient(http_client=async_client, min_jitter=0, max_jitter=0, max_retries=0)
+
+            with (
+                patch("boun_scrape.scraper.flow.fetch_departments", return_value=ll_depts),
+                patch("boun_scrape.scraper.flow.fetch_department_schedule", side_effect=mock_both_ok),
+            ):
+                res = await scrape_term_pipeline(client, "2026/2027-1")
+                assert res.succeeded_departments == ["LL"]
+                assert res.failed_departments == []
+                assert {c.course_code for c in res.courses} == {"EL 301", "GER 202"}
+                assert res.department_course_counts == {
+                    ("LL", "WESTERN LANGUAGES & LITERATURES"): 1,
+                    ("LL", "ENGLISH LITERATURE"): 1,
+                }
+
+            # Partial failure: one bolum succeeds, second fails -> LL must NOT be in succeeded_departments
+            async def mock_one_fails(_client, term: str, dept: Department) -> list[Course]:
+                if dept.bolum == "ENGLISH LITERATURE":
+                    raise BounHttpError("transient 500", status_code=500)
+                return [Course(term=term, department="LL", course_code="GER 202", section="01", course_name="GERMAN II")]
+
+            with (
+                patch("boun_scrape.scraper.flow.fetch_departments", return_value=ll_depts),
+                patch("boun_scrape.scraper.flow.fetch_department_schedule", side_effect=mock_one_fails),
+                patch("boun_scrape.scraper.flow.asyncio.sleep", return_value=None),
+            ):
+                res_partial = await scrape_term_pipeline(client, "2026/2027-1")
+                assert res_partial.succeeded_departments == []
+                assert res_partial.failed_departments == ["LL"]
+
+    @pytest.mark.asyncio
+    async def test_enrichment_repairs_corrupted_desc_url_and_detects_english_on_tr_catalog(self) -> None:
+        from boun_scrape.domain.models import CatalogDescription, Course
+        from boun_scrape.scraper.enrichment import (
+            _build_catalog_descriptions,
+            _merge_catalog_htmls,
+            enrich_courses_with_descriptions_and_syllabi,
+        )
+
+        # 1. Defensive desc_url normalization when fetching stored §ion= / %C2%A7ion= URLs
+        requested_urls: list[str] = []
+
+        def desc_handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            return httpx.Response(
+                200,
+                text='<a href="https://bogazici.edu.tr/en/pages/undergraduate-catalogue/213">Course Description</a>',
+            )
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(desc_handler),
+            base_url="https://registration.bogazici.edu.tr",
+        ) as async_client:
+            client = BounScraperClient(http_client=async_client, min_jitter=0, max_jitter=0)
+            c = Course(
+                term="2026/2027-1",
+                department="CMPE",
+                course_code="CMPE 150",
+                section="01",
+                course_name="INTRO",
+                desc_url="/scripts/schedule/coursedescription.asp?course=CMPE150\u00a7ion=01&term=2026/2027-1",
+            )
+            await enrich_courses_with_descriptions_and_syllabi(client, [c])
+            assert requested_urls == [
+                "https://registration.bogazici.edu.tr/scripts/schedule/coursedescription.asp?course=CMPE150&section=01&term=2026/2027-1"
+            ]
+            assert "&section=01" in c.desc_url and "§" not in c.desc_url
+
+        # 2. Catalog TR/EN language detection: English on /tr/ page routes to en_text, Turkish stays in tr_text
+        tr_html = (
+            '<div class="accordion"><a>COURSE DESCRIPTIONS</a><div class="accordion-text">'
+            "<p><strong>MIS 251 Information Technology Infrastructures (3+0+0) 3 ECTS 6</strong><br/>"
+            "This course covers the fundamentals of computer systems, operating systems, and network architectures.</p>"
+            "<p><strong>TKL 101 Türk Dili ve Edebiyatı I (3+0+0) 3 AKTS 5</strong><br/>"
+            "Bu ders temel edebiyat kavramları ve modern Türk şiiri üzerine odaklanır.</p>"
+            "</div></div>"
+        )
+        merged = _merge_catalog_htmls(
+            [("tr", "https://bogazici.edu.tr/tr/pages/lisans-programlari/99")],
+            [tr_html],
+        )
+        assert merged["MIS251"]["en_text"] != ""
+        assert merged["MIS251"]["tr_text"] == ""
+        assert merged["TKL101"]["tr_text"] != ""
+        assert merged["TKL101"]["en_text"] == ""
+
+        # 3. Prior misfiled English in tr_text self-heals into en_text during _build_catalog_descriptions
+        stale_prior = {
+            "MIS251": CatalogDescription(
+                course_code="MIS251",
+                display_code="MIS 251",
+                title="Information Technology Infrastructures",
+                tr_url="https://bogazici.edu.tr/tr/pages/lisans-programlari/99",
+                tr_text="This course covers the fundamentals of computer systems and networks.",
+            )
+        }
+        rebuilt = _build_catalog_descriptions(stale_prior, merged)
+        assert rebuilt["MIS251"].en_text != ""
+        assert rebuilt["MIS251"].tr_text == ""
+        assert rebuilt["TKL101"].tr_text != ""
+

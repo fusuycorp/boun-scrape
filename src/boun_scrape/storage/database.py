@@ -51,13 +51,14 @@ CREATE TABLE IF NOT EXISTS departments (
     code TEXT NOT NULL,
     name TEXT NOT NULL,
     term TEXT NOT NULL,
-    url_bolum TEXT,
+    url_bolum TEXT NOT NULL DEFAULT '',
+    discovery_source TEXT NOT NULL DEFAULT 'live',
     cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     last_scraped_at TIMESTAMP,
     course_count INTEGER DEFAULT 0,
     last_status TEXT DEFAULT 'PENDING',
     last_error TEXT,
-    PRIMARY KEY(code, term)
+    PRIMARY KEY(code, term, url_bolum)
 );
 
 -- Courses table
@@ -439,7 +440,8 @@ class DatabaseManager:
             conn,
             "departments",
             [
-                ("url_bolum", "TEXT"),
+                ("url_bolum", "TEXT NOT NULL DEFAULT ''"),
+                ("discovery_source", "TEXT NOT NULL DEFAULT 'live'"),
                 ("cached_at", "TIMESTAMP"),
                 ("last_scraped_at", "TIMESTAMP"),
                 ("course_count", "INTEGER DEFAULT 0"),
@@ -449,6 +451,9 @@ class DatabaseManager:
         )
         if "cached_at" not in dept_cols:
             conn.execute("UPDATE departments SET cached_at = CURRENT_TIMESTAMP WHERE cached_at IS NULL")
+            conn.commit()
+        if "discovery_source" not in dept_cols:
+            conn.execute("UPDATE departments SET discovery_source = 'live' WHERE discovery_source IS NULL")
             conn.commit()
 
         course_cols = self._add_missing_columns(
@@ -523,6 +528,7 @@ class DatabaseManager:
             conn.execute(index_sql)
 
         self._backfill_legacy_data(conn)
+        self._migrate_departments_pk(conn)
         self._migrate_course_slots_fk(conn)
 
     def _begin_immediate_with_retry(self, conn: sqlite3.Connection) -> bool:
@@ -609,3 +615,93 @@ class DatabaseManager:
                 conn.execute("ROLLBACK")
         finally:
             conn.execute("PRAGMA foreign_keys = ON")
+
+    def _has_valid_departments_pk(self, conn: sqlite3.Connection) -> bool:
+        try:
+            col_rows = conn.execute("PRAGMA table_info(departments)").fetchall()
+        except sqlite3.OperationalError:
+            return True
+        if not col_rows:
+            return True
+        pk_cols = [r["name"] for r in sorted(col_rows, key=lambda r: r["pk"]) if r["pk"] > 0]
+        by_name = {r["name"]: r for r in col_rows}
+        url_bolum_col = by_name.get("url_bolum")
+        return (
+            pk_cols == ["code", "term", "url_bolum"]
+            and url_bolum_col is not None
+            and url_bolum_col["notnull"] == 1
+        )
+
+    def _migrate_departments_pk(self, conn: sqlite3.Connection) -> None:
+        """Idempotently rebuild departments with composite PRIMARY KEY(code, term, url_bolum)."""
+        if self._has_valid_departments_pk(conn):
+            return
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(departments)").fetchall()}
+        bolum_expr = (
+            "COALESCE(NULLIF(TRIM(url_bolum), ''), NULLIF(TRIM(bolum), ''), '')"
+            if "bolum" in existing_cols
+            else "COALESCE(TRIM(url_bolum), '')"
+        )
+        source_expr = (
+            "COALESCE(NULLIF(discovery_source, ''), 'live')"
+            if "discovery_source" in existing_cols
+            else "'live'"
+        )
+        try:
+            if not self._begin_immediate_with_retry(conn):
+                return
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS departments_new (
+                    code TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    term TEXT NOT NULL,
+                    url_bolum TEXT NOT NULL DEFAULT '',
+                    discovery_source TEXT NOT NULL DEFAULT 'live',
+                    cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_scraped_at TIMESTAMP,
+                    course_count INTEGER DEFAULT 0,
+                    last_status TEXT DEFAULT 'PENDING',
+                    last_error TEXT,
+                    PRIMARY KEY(code, term, url_bolum)
+                )
+                """
+            )
+            conn.execute(
+                f"""
+                INSERT OR REPLACE INTO departments_new (
+                    code, name, term, url_bolum, discovery_source,
+                    cached_at, last_scraped_at, course_count, last_status, last_error
+                )
+                SELECT
+                    COALESCE(code, ''),
+                    COALESCE(name, code, ''),
+                    COALESCE(term, ''),
+                    {bolum_expr},
+                    {source_expr},
+                    COALESCE(cached_at, CURRENT_TIMESTAMP),
+                    last_scraped_at,
+                    COALESCE(course_count, 0),
+                    COALESCE(last_status, 'PENDING'),
+                    last_error
+                FROM departments
+                WHERE code IS NOT NULL AND code != '' AND term IS NOT NULL AND term != ''
+                """
+            )
+            conn.execute("DROP TABLE departments")
+            conn.execute("ALTER TABLE departments_new RENAME TO departments")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_departments_term ON departments(term)")
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except sqlite3.OperationalError as exc:
+            if "no transaction" in str(exc).lower():
+                logger.warning("departments PK migration commit benign: %s", exc)
+            else:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        except Exception as exc:
+            logger.warning("departments PK migration failed: %s", exc)
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise

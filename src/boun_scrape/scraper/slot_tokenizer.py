@@ -98,54 +98,90 @@ _VALID_SINGLE_HOURS: frozenset[str] = frozenset(str(h) for h in range(1, 10))
 _VALID_DOUBLE_HOURS: frozenset[str] = frozenset(str(h) for h in range(10, 15))
 
 
-def _partition_hours(raw: str, num_slots: int) -> list[str] | None:
-    """Partition concatenated period digits into `num_slots` valid BUIS periods (1..14)."""
-    n = len(raw)
-    memo: dict[tuple[int, int], list[str] | None] = {}
+def _candidate_hour_tokens(raw: str, pos: int) -> list[tuple[int, str]]:
+    """Return valid 1-digit and 2-digit BUIS period tokens starting at `pos`."""
+    candidates: list[tuple[int, str]] = []
+    if raw[pos] in _VALID_SINGLE_HOURS:
+        candidates.append((1, raw[pos]))
+    if pos + 2 <= len(raw) and raw[pos : pos + 2] in _VALID_DOUBLE_HOURS:
+        candidates.append((2, raw[pos : pos + 2]))
+    return candidates
 
-    def _solve(pos: int, remaining: int) -> list[str] | None:
-        key = (pos, remaining)
-        if key in memo:
-            return memo[key]
+
+def _partition_hours(
+    raw: str,
+    num_slots: int,
+    days: list[str] | None = None,
+    *,
+    require_same_day_increasing: bool = False,
+) -> list[str] | None:
+    """Partition concatenated period digits into `num_slots` valid BUIS periods (1..14).
+
+    When `days` and `require_same_day_increasing=True` are provided, enforces strictly
+    increasing hours within each contiguous same-day run (e.g. `MMMTTT` + `1211134` ->
+    `['1', '2', '11', '1', '3', '4']`).
+    """
+    n = len(raw)
+    enforce_mono = bool(require_same_day_increasing and days is not None and len(days) == num_slots)
+    memo: dict[tuple[int, int, int], list[str] | None] = {}
+
+    def _solve(pos: int, slot_idx: int, prev_hour: int) -> list[str] | None:
+        remaining = num_slots - slot_idx
         rem_chars = n - pos
         if remaining == 0:
             return [] if rem_chars == 0 else None
         if rem_chars < remaining or rem_chars > remaining * 2:
-            memo[key] = None
             return None
 
+        is_same_day = enforce_mono and slot_idx > 0 and days is not None and days[slot_idx] == days[slot_idx - 1]
+        min_hour = prev_hour if is_same_day else 0
+        key = (pos, slot_idx, min_hour)
+        if key in memo:
+            return memo[key]
+
         # Prefer single-digit (1..9) before two-digit (10..14) when ambiguous, preserving ascending-hour convention.
-        if raw[pos] in _VALID_SINGLE_HOURS:
-            tail = _solve(pos + 1, remaining - 1)
+        for step, tok in _candidate_hour_tokens(raw, pos):
+            val = int(tok)
+            if enforce_mono and val <= min_hour:
+                continue
+            tail = _solve(pos + step, slot_idx + 1, val)
             if tail is not None:
-                res = [raw[pos], *tail]
-                memo[key] = res
-                return res
-        if pos + 2 <= n and raw[pos : pos + 2] in _VALID_DOUBLE_HOURS:
-            tail = _solve(pos + 2, remaining - 1)
-            if tail is not None:
-                res = [raw[pos : pos + 2], *tail]
+                res = [tok, *tail]
                 memo[key] = res
                 return res
         memo[key] = None
         return None
 
-    return _solve(0, num_slots)
+    return _solve(0, 0, 0)
 
 
-def parse_hours(hour_str: str | None, num_slots: int) -> list[str]:
+def _fallback_split_hours(raw: str, num_slots: int) -> list[str]:
+    """Best-effort split when a raw hour digit string cannot be partitioned into 1..14."""
+    num_2_digit = len(raw) - num_slots
+    num_single_digit = max(0, num_slots - num_2_digit)
+    res: list[str] = list(raw[:num_single_digit])
+    remainder = raw[num_single_digit:]
+    res.extend(remainder[i : i + 2] for i in range(0, len(remainder), 2))
+    if len(res) < num_slots:
+        res.extend([""] * (num_slots - len(res)))
+    return res[:num_slots]
+
+
+def parse_hours(
+    hour_str: str | None, num_slots: int, days: list[str] | None = None
+) -> list[str]:
     """Parse class hour periods from concatenated or space-separated strings.
 
-    Partitions concatenated periods into valid BUIS slots (1..14) without assuming
-    monotonic hour ordering across multi-day rows (e.g., '1078' for 3 slots -> ['10', '7', '8']).
+    Partitions concatenated periods into valid BUIS slots (1..14). When `days` is
+    provided, prefers a partition whose hours are strictly increasing within each
+    contiguous same-day run without assuming monotonic ordering across different days
+    (e.g., `MMMTTT` + `'1211134'` -> `['1', '2', '11', '1', '3', '4']`, and
+    `'1078'` across `MWF` -> `['10', '7', '8']`).
     """
     if num_slots <= 0:
         return []
 
-    if not hour_str:
-        return [""] * num_slots
-
-    cleaned = hour_str.strip()
+    cleaned = (hour_str or "").strip()
     if not cleaned:
         return [""] * num_slots
 
@@ -157,24 +193,18 @@ def parse_hours(hour_str: str | None, num_slots: int) -> list[str]:
         return tokens
 
     raw = "".join(tokens)
-    if len(raw) == num_slots:
-        return list(raw)
-
-    if len(raw) < num_slots:
+    if len(raw) <= num_slots:
         return list(raw) + [""] * (num_slots - len(raw))
 
+    if days is not None and len(days) == num_slots:
+        partitioned = _partition_hours(raw, num_slots, days=days, require_same_day_increasing=True)
+        if partitioned is not None:
+            return partitioned
     partitioned = _partition_hours(raw, num_slots)
     if partitioned is not None:
         return partitioned
 
-    num_2_digit = len(raw) - num_slots
-    num_single_digit = max(0, num_slots - num_2_digit)
-    res: list[str] = list(raw[:num_single_digit])
-    remainder = raw[num_single_digit:]
-    res.extend(remainder[i : i + 2] for i in range(0, len(remainder), 2))
-    if len(res) < num_slots:
-        res.extend([""] * (num_slots - len(res)))
-    return res[:num_slots]
+    return _fallback_split_hours(raw, num_slots)
 
 
 _BLOCK_TAGS: frozenset[str] = frozenset({"div", "p", "li", "tr"})
@@ -203,6 +233,11 @@ class _RoomTokenAccumulator:
 
     def emit_sep(self, kind: str) -> None:
         if not self._has_started():
+            if kind != "pipe":
+                return
+            self._flush()
+            self.was_delimited = True
+            self.last_sep = "pipe"
             return
         if kind == "nl" and self.last_sep in ("br", "pipe", "block", "nl") and not self.buf and not self.has_nbsp_placeholder:
             return
@@ -355,7 +390,7 @@ def build_slots(
             return []
 
     num_slots = len(days)
-    hours = parse_hours(hour_str, num_slots)
+    hours = parse_hours(hour_str, num_slots, days=days)
     if room_cell is not None:
         tokens, was_delimited = extract_room_tokens(room_cell, num_slots)
         rooms = bind_rooms(tokens, num_slots, was_delimited=was_delimited)

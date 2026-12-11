@@ -80,6 +80,15 @@ class TestParseHours:
         assert parse_hours("110", 2) == ["1", "10"]
         assert parse_hours("1213", 3) == ["1", "2", "13"]
 
+    def test_day_aware_monotonic_partition_ger_202(self) -> None:
+        # 2026/2027-1 GER 202.01: MMMTTT + 1211134 -> M1, M2, M11, T1, T3, T4 (not M1, M2, M1, T1, T13, T4)
+        days = parse_days("MMMTTT")
+        assert parse_hours("1211134", len(days), days=days) == ["1", "2", "11", "1", "3", "4"]
+        # Multi-day non-monotonic across different days still works cleanly
+        assert parse_hours("1078", 3, days=["M", "T", "T"]) == ["10", "7", "8"]
+        assert parse_hours("1112", 3, days=["M", "M", "T"]) == ["1", "11", "2"]
+        assert parse_hours("10111011", 4, days=["M", "M", "T", "T"]) == ["10", "11", "10", "11"]
+
     def test_space_separated_tokens(self) -> None:
         assert parse_hours("1 2 3", 3) == ["1", "2", "3"]
         assert parse_hours("10 11", 2) == ["10", "11"]
@@ -175,6 +184,30 @@ class TestExtractRoomTokensDOM:
             tokens, was_delimited = extract_room_tokens(cell, 2)
             assert was_delimited is False
             assert bind_rooms(tokens, 2, was_delimited=was_delimited) == ["NH 103", "NH 103"]
+
+    def test_leading_space_before_pipe_preserves_blank_slot_zero_phys585(self) -> None:
+        # 2026/2027-1 PHYS585.01: leading ASCII space before red '|' must emit slot 0 blank placeholder
+        td_html = (
+            '<td> <span style="color:red">|</span> '
+            '<span>N/A</span> <span style="color:red">|</span> '
+            '<span>KB SHANNON-232</span> <span style="color:red">|</span> '
+            "<span>KB SHANNON-232</span>&nbsp;</td>"
+        )
+        cell = BeautifulSoup(td_html, "html.parser").td
+        tokens, was_delimited = extract_room_tokens(cell, 4)
+        assert was_delimited is True
+        assert bind_rooms(tokens, 4, was_delimited=was_delimited) == [
+            "",
+            "N/A",
+            "KB SHANNON-232",
+            "KB SHANNON-232",
+        ]
+        assert parse_rooms(" | N/A | KB SHANNON-232 | KB SHANNON-232", 4) == [
+            "",
+            "N/A",
+            "KB SHANNON-232",
+            "KB SHANNON-232",
+        ]
 
 
 class TestClassifySessionType:

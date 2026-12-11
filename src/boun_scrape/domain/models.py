@@ -226,6 +226,8 @@ class TermScrapeResult:
     verified_syllabus_urls: list[str] = field(default_factory=list)
     catalog_descriptions: list[CatalogDescription] = field(default_factory=list)
     verified_catalog_codes: list[str] = field(default_factory=list)
+    used_fallback_departments: bool = False
+    department_course_counts: dict[tuple[str, str], int] = field(default_factory=dict)
 
 
 @dataclass(slots=True, kw_only=True)

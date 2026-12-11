@@ -26,98 +26,99 @@ SCHEDULE_DEPT_URL = "/scripts/sch.asp"
 
 
 DEFAULT_KNOWN_DEPARTMENT_CODES: list[tuple[str, str]] = [
-    ("AD", "ADMINISTRATION"),
-    ("AE", "ADULT EDUCATION"),
+    ("AD", "MANAGEMENT"),
     ("ASIA", "ASIAN STUDIES"),
+    ("ASIA", "ASIAN STUDIES WITH THESIS"),
     ("ATA", "ATATURK INSTITUTE FOR MODERN TURKISH HISTORY"),
     ("AUTO", "AUTOMOTIVE ENGINEERING"),
+    ("BIO", "MOLECULAR BIOLOGY & GENETICS"),
     ("BIS", "BUSINESS INFORMATION SYSTEMS"),
+    ("BIS", "BUSINESS INFORMATION SYSTEMS (WITH THESIS)"),
     ("BM", "BIOMEDICAL ENGINEERING"),
-    ("BME", "BIOMEDICAL ENGINEERING"),
-    ("BPH", "BIOPHYSICS"),
-    ("BUS", "MANAGEMENT"),
+    ("CCS", "CRITICAL AND CULTURAL STUDIES"),
+    ("CE", "CIVIL ENGINEERING"),
+    ("CEM", "CONSTRUCTION ENGINEERING AND MANAGEMENT"),
     ("CET", "COMPUTER EDUCATION & EDUCATIONAL TECHNOLOGY"),
+    ("CET", "EDUCATIONAL TECHNOLOGY"),
     ("CHE", "CHEMICAL ENGINEERING"),
     ("CHEM", "CHEMISTRY"),
-    ("CHIN", "CHINESE"),
-    ("CINT", "CONFERENCE INTERPRETING"),
-    ("CL", "CLASSICAL LANGUAGES"),
     ("CMPE", "COMPUTER ENGINEERING"),
     ("COGS", "COGNITIVE SCIENCE"),
-    ("CONF", "CONFERENCE INTERPRETING"),
-    ("CS", "COMPUTER SCIENCE"),
-    ("CTR", "CONSTRUCTION TECHNOLOGY AND MANAGEMENT"),
-    ("DR", "DIRECTING"),
+    ("COMP", "COMPUTER PROGRAMMING  PROGRAM"),
+    ("CSE", "COMPUTATIONAL SCIENCE & ENGINEERING"),
+    ("DSAI", "DATA SCIENCE AND ARTIFICIAL INTELLIGENCE"),
     ("EC", "ECONOMICS"),
-    ("ECE", "EARLY CHILDHOOD EDUCATION"),
     ("ED", "EDUCATIONAL SCIENCES"),
     ("EE", "ELECTRICAL & ELECTRONICS ENGINEERING"),
-    ("EF", "FACULTY OF EDUCATION"),
-    ("EFL", "ENGLISH AS A FOREIGN LANGUAGE"),
-    ("ENG", "ENGLISH"),
-    ("ENGC", "ENGLISH COMPOSITION"),
-    ("ENGR", "ENGINEERING"),
+    ("EF", "ECONOMICS AND FINANCE"),
+    ("ELT", "ELECTRONICS  PROGRAM"),
     ("ENV", "ENVIRONMENTAL SCIENCES"),
     ("ENVT", "ENVIRONMENTAL TECHNOLOGY"),
     ("EQE", "EARTHQUAKE ENGINEERING"),
-    ("ERM", "EXECUTIVE REAL ESTATE MANAGEMENT"),
-    ("ESC", "ENVIRONMENTAL SCIENCES"),
+    ("ES", "EUROPEAN STUDIES"),
     ("ETM", "ENGINEERING AND TECHNOLOGY MANAGEMENT"),
-    ("EX", "EXCHANGE"),
-    ("FA", "FINE ARTS"),
+    ("FE", "FINANCIAL ENGINEERING"),
+    ("FET", "FUEL AND ENERGY TECHNOLOGIES"),
+    ("FILM", "FILM AND MEDIA STUDIES"),
     ("FLED", "FOREIGN LANGUAGE EDUCATION"),
-    ("FPA", "FILM AND PERFORMING ARTS"),
-    ("FRE", "FRENCH"),
-    ("GE", "GENERAL EDUCATION"),
-    ("GED", "GENERAL EDUCATION"),
-    ("GER", "GERMAN"),
+    ("FLT", "FOREIGN LANGUAGE TEACHING (WITHOUT THESIS)"),
+    ("GED", "GEODESY"),
+    ("GIAP", "GLOBAL & INTERNATIONAL AFFAIRS"),
     ("GPH", "GEOPHYSICS"),
     ("GUID", "GUIDANCE & PSYCHOLOGICAL COUNSELING"),
     ("HIST", "HISTORY"),
-    ("HUM", "HUMANITIES"),
+    ("HUM", "HUMANITIES COURSES COORDINATOR"),
     ("IE", "INDUSTRIAL ENGINEERING"),
-    ("INTR", "INTERNATIONAL RELATIONS"),
+    ("INCT", "INTERNATIONAL COMPETITION AND TRADE"),
+    ("INT", "CONFERENCE INTERPRETING"),
     ("INTT", "INTERNATIONAL TRADE"),
-    ("ITA", "ITALIAN"),
-    ("JP", "JAPANESE"),
-    ("KOR", "KOREAN"),
-    ("LAT", "LATIN"),
-    ("LAW", "LAW"),
+    ("INTT", "INTERNATIONAL TRADE MANAGEMENT"),
+    ("ISEM", "INFORMATION SYSTEMS ENGINEERING"),
+    ("LAW", "LAW PR."),
     ("LING", "LINGUISTICS"),
-    ("LL", "LIFELONG LEARNING"),
+    ("LL", "ENGLISH LITERATURE"),
+    ("LL", "WESTERN LANGUAGES & LITERATURES"),
     ("LS", "LEARNING SCIENCES"),
+    ("MAN", "BUSINESS ADMINISTRATION PROGRAM"),
     ("MATH", "MATHEMATICS"),
+    ("MDSI", "MEDICAL SYSTEMS & INFORMATICS"),
     ("ME", "MECHANICAL ENGINEERING"),
-    ("MED", "MEDICAL EDUCATION"),
-    ("MECA", "MECHATRONICS"),
-    ("MIR", "INTERNATIONAL RELATIONS: TURKEY, EUROPE AND THE MIDDLE EAST"),
+    ("MECA", "MECHATRONICS ENGINEERING (WITH THESIS)"),
+    ("MECA", "MECHATRONICS ENGINEERING (WITHOUT THESIS)"),
+    ("MIR", "INTERNATIONAL RELATIONS:TURKEY,EUROPE AND THE MIDDLE EAST"),
+    ("MIR", "INTERNATIONAL RELATIONS:TURKEY,EUROPE AND THE MIDDLE EAST WITH THESIS"),
     ("MIS", "MANAGEMENT INFORMATION SYSTEMS"),
-    ("MS", "MATERIALS SCIENCE"),
-    ("PA", "PERFORMING ARTS"),
+    ("MSG", "TURİZM VE OTEL İŞLETMECİLİĞİ PROGRAMI"),
+    ("NE", "NUCLEAR ENGINEERING"),
+    ("PA", "FINE ARTS"),
     ("PE", "PHYSICAL EDUCATION"),
+    ("PEDU", "INTEGRATED BS&MS PROGRAM IN TEACHING PHYSICS"),
+    ("PF", "PEDAGOGICAL FORMATION CERTIFICATE PROGRAM"),
     ("PHIL", "PHILOSOPHY"),
     ("PHYS", "PHYSICS"),
-    ("POLS", "POLITICAL SCIENCE & INTERNATIONAL RELATIONS"),
+    ("POLS", "POLITICAL SCIENCE&INTERNATIONAL RELATIONS"),
+    ("PRED", "EARLY CHILDHOOD EDUCATION"),
     ("PRED", "PRIMARY EDUCATION"),
+    ("PRMA", "UNDERGRADUATE PROGRAM IN MATHEMATICS EDUCATION"),
+    ("PRSC", "UNDERGRADUATE PROGRAM IN SCIENCE EDUCATION"),
+    ("PRSO", "UNDERGRADUATE PROGRAM IN PRESCHOOL EDUCATION"),
     ("PSY", "PSYCHOLOGY"),
-    ("RU", "RUSSIAN"),
+    ("SCED", "MATHEMATICS AND SCIENCE EDUCATION"),
     ("SCED", "SECONDARY SCHOOL SCIENCE AND MATHEMATICS EDUCATION"),
-    ("SCO", "SYSTEMS AND CONTROL"),
-    ("SE", "SOFTWARE ENGINEERING"),
+    ("SCO", "SYSTEMS & CONTROL ENGINEERING"),
     ("SOC", "SOCIOLOGY"),
-    ("SPAN", "SPANISH"),
-    ("SPL", "SPECIAL EDUCATION"),
-    ("STS", "SCIENCE, TECHNOLOGY AND SOCIETY"),
+    ("SPL", "SOCIAL POLICY WITH THESIS"),
     ("SWE", "SOFTWARE ENGINEERING"),
-    ("SWO", "SOCIAL WORK"),
-    ("TK", "TURKISH"),
+    ("SWE", "SOFTWARE ENGINEERING WITH THESIS"),
+    ("TK", "TURKISH COURSES COORDINATOR"),
+    ("TKL", "TURKISH LANGUAGE & LITERATURE"),
+    ("TOUR", "TOURISM ADMINISTRATION PROGRAM"),
+    ("TR", "TRANSLATION & INTERPRETING"),
+    ("TR", "TRANSLATION AND INTERPRETING STUDIES"),
+    ("TRM", "SUSTAINABLE TOURISM MANAGEMENT"),
+    ("TRM", "TOURISM ADMINISTRATION"),
     ("TRM", "TOURISM MANAGEMENT"),
-    ("TRP", "TRANSLATION STUDIES"),
-    ("TRX", "TRANSLATION AND INTERPRETING"),
-    ("TS", "TURKISH STUDIES"),
-    ("TURK", "TURKISH LANGUAGE & LITERATURE"),
-    ("WTR", "WRITING"),
-    ("WW", "WESTERN LANGUAGES"),
+    ("WTR", "TRANSLATION"),
     ("XMBA", "EXECUTIVE MBA"),
     ("YADYOK", "SCHOOL OF FOREIGN LANGUAGES"),
 ]
@@ -226,6 +227,25 @@ async def fetch_department_schedule(
     )
 
 
+def _merge_department_candidates(
+    primary: list[Department],
+    secondary: list[Department],
+) -> list[Department]:
+    """Union two department lists by (code, bolum), dropping blank-bolum stubs when real bolums exist."""
+    merged: list[Department] = []
+    seen: set[tuple[str, str]] = set()
+    for dept in (*primary, *secondary):
+        code = dept.code.strip()
+        bolum = (dept.bolum or "").strip()
+        key = (code.upper(), bolum.upper())
+        if not code or key in seen:
+            continue
+        seen.add(key)
+        merged.append(Department(code=code, name=dept.name, bolum=bolum or None, url=dept.url))
+    codes_with_bolum = {d.code.upper() for d in merged if d.bolum}
+    return [d for d in merged if d.bolum or d.code.upper() not in codes_with_bolum]
+
+
 async def _resolve_pipeline_departments(
     client: BounScraperClient,
     term: str,
@@ -236,10 +256,11 @@ async def _resolve_pipeline_departments(
     *,
     prefetched_viewstate: dict[str, str] | None = None,
     historical_departments: list[Department] | None = None,
-) -> list[Department]:
-    """Fetch and filter the list of target departments for scrape_term_pipeline."""
+) -> tuple[list[Department], bool]:
+    """Fetch and filter target departments for scrape_term_pipeline, returning (departments, used_fallback)."""
     departments: list[Department] = []
     fetch_error: Exception | None = None
+    used_fallback = False
     try:
         departments = await fetch_departments(client, term, prefetched_viewstate=prefetched_viewstate)
     except Exception as exc:
@@ -251,6 +272,11 @@ async def _resolve_pipeline_departments(
         )
 
     if not departments:
+        used_fallback = True
+        default_depts = [
+            Department(code=code, name=name, bolum=name)
+            for code, name in DEFAULT_KNOWN_DEPARTMENT_CODES
+        ]
         if cached_departments:
             logger.info(
                 "Using %d cached departments for term %s (live discovery blocked/unavailable)",
@@ -259,24 +285,21 @@ async def _resolve_pipeline_departments(
             )
             departments = cached_departments
         elif historical_departments:
+            departments = _merge_department_candidates(historical_departments, default_depts)
             logger.info(
-                "Using %d historically known DB departments for term %s (live discovery blocked/unavailable)",
-                len(historical_departments),
+                "Using %d merged historical+default departments for term %s (live discovery blocked/unavailable)",
+                len(departments),
                 term,
             )
-            departments = historical_departments
         else:
             logger.warning(
                 "No cached/historical departments found for term %s and live discovery failed (%s). "
                 "Dropping into heuristic mode using %d default known Boğaziçi departments.",
                 term,
                 fetch_error or "no departments returned",
-                len(DEFAULT_KNOWN_DEPARTMENT_CODES),
+                len(default_depts),
             )
-            departments = [
-                Department(code=code, name=name, bolum=name)
-                for code, name in DEFAULT_KNOWN_DEPARTMENT_CODES
-            ]
+            departments = default_depts
 
     if target_departments:
         target_set = {d.upper().strip() for d in target_departments}
@@ -292,26 +315,50 @@ async def _resolve_pipeline_departments(
             )
             departments = [d for d in departments if d.code not in completed_department_codes]
 
-    return departments
+    return departments, used_fallback
 
 
 def _partition_dept_results(
     departments: list[Department],
     results: list[list[Course] | BaseException],
-) -> tuple[list[Course], list[tuple[Department, BaseException]], list[str], list[str]]:
-    """Separate succeeded department courses from failures."""
+) -> tuple[list[Course], list[tuple[Department, BaseException]], dict[tuple[str, str], int]]:
+    """Separate succeeded department courses from failures and track per-(code, bolum) counts."""
     all_courses: list[Course] = []
     failures: list[tuple[Department, BaseException]] = []
-    succeeded: list[str] = []
-    failed: list[str] = []
+    dept_course_counts: dict[tuple[str, str], int] = {}
     for dept, result in zip(departments, results):
         if isinstance(result, BaseException):
             failures.append((dept, result))
-            failed.append(dept.code)
             continue
         all_courses.extend(result)
-        succeeded.append(dept.code)
-    return all_courses, failures, succeeded, failed
+        dept_course_counts[(dept.code, (dept.bolum or "").strip())] = len(result)
+    return all_courses, failures, dept_course_counts
+
+
+def _summarize_department_codes(
+    departments: list[Department],
+    failures: list[tuple[Department, BaseException]],
+) -> tuple[list[str], list[str]]:
+    """Compute disjoint, deduplicated succeeded/failed department codes.
+
+    A multi-bolum code succeeds only when ALL of its bolum scrapes succeed; any
+    bolum failure keeps the code out of succeeded_departments so stale pruning
+    cannot wipe the other bolum's persisted courses.
+    """
+    failed_set = {dept.code for dept, _ in failures}
+    succeeded_codes: list[str] = []
+    failed_codes: list[str] = []
+    seen_succeeded: set[str] = set()
+    seen_failed: set[str] = set()
+    for dept in departments:
+        if dept.code in failed_set:
+            if dept.code not in seen_failed:
+                seen_failed.add(dept.code)
+                failed_codes.append(dept.code)
+        elif dept.code not in seen_succeeded:
+            seen_succeeded.add(dept.code)
+            succeeded_codes.append(dept.code)
+    return succeeded_codes, failed_codes
 
 
 class _TermScrapeExecutor:
@@ -402,9 +449,8 @@ async def _run_secondary_retry_sweep(
     term: str,
     failures: list[tuple[Department, BaseException]],
     all_courses: list[Course],
-    succeeded_departments: list[str],
-    failed_departments: list[str],
-) -> tuple[list[tuple[Department, BaseException]], list[str]]:
+    dept_course_counts: dict[tuple[str, str], int],
+) -> list[tuple[Department, BaseException]]:
     """Retry transiently failed departments once after a brief backoff."""
     retry_candidates = [dept for dept, _ in failures]
     logger.info(
@@ -417,22 +463,15 @@ async def _run_secondary_retry_sweep(
         *[executor.scrape_single_dept(d) for d in retry_candidates],
         return_exceptions=True,
     )
-    recovered_depts: set[str] = set()
     remaining_failures: list[tuple[Department, BaseException]] = []
     for dept, res in zip(retry_candidates, retry_results):
         if not isinstance(res, BaseException):
             all_courses.extend(res)
-            succeeded_departments.append(dept.code)
-            recovered_depts.add(dept.code)
+            dept_course_counts[(dept.code, (dept.bolum or "").strip())] = len(res)
             logger.info("Department %s recovered on secondary retry sweep", dept.code)
         else:
             remaining_failures.append((dept, res))
-    if not recovered_depts:
-        return remaining_failures, failed_departments
-    return (
-        remaining_failures,
-        [code for code in failed_departments if code not in recovered_depts],
-    )
+    return remaining_failures
 
 
 def _raise_fatal_failure(failures: list[tuple[Department, BaseException]]) -> None:
@@ -457,7 +496,7 @@ async def scrape_term_pipeline(
     historical_departments: list[Department] | None = None,
 ) -> TermScrapeResult:
     """Execute end-to-end term scraping pipeline with concurrency rate-limiting."""
-    departments = await _resolve_pipeline_departments(
+    departments, used_fallback = await _resolve_pipeline_departments(
         client,
         term,
         cached_departments,
@@ -470,7 +509,11 @@ async def scrape_term_pipeline(
     if not departments:
         logger.info("No departments remaining to scrape for term %s after filters", term)
         return TermScrapeResult(
-            courses=[], departments=[], succeeded_departments=[], failed_departments=[]
+            courses=[],
+            departments=[],
+            succeeded_departments=[],
+            failed_departments=[],
+            used_fallback_departments=used_fallback,
         )
 
     executor = _TermScrapeExecutor(client, term, len(departments), concurrency, progress_callback)
@@ -478,7 +521,7 @@ async def scrape_term_pipeline(
         *[executor.scrape_single_dept(d) for d in departments], return_exceptions=True
     )
 
-    all_courses, failures, succeeded_departments, failed_departments = _partition_dept_results(
+    all_courses, failures, dept_course_counts = _partition_dept_results(
         departments, list(results)
     )
     _raise_fatal_failure(failures)
@@ -486,8 +529,8 @@ async def scrape_term_pipeline(
         raise BounHttpError("Registration portal is hard down (circuit breaker tripped via failed root canary)")
 
     if failures:
-        failures, failed_departments = await _run_secondary_retry_sweep(
-            executor, term, failures, all_courses, succeeded_departments, failed_departments
+        failures = await _run_secondary_retry_sweep(
+            executor, term, failures, all_courses, dept_course_counts
         )
         _raise_fatal_failure(failures)
         if executor.circuit_breaker_tripped:
@@ -504,9 +547,13 @@ async def scrape_term_pipeline(
         if len(failures) == len(departments):
             raise failures[0][1]
 
+    succeeded_departments, failed_departments = _summarize_department_codes(departments, failures)
+
     return TermScrapeResult(
         courses=all_courses,
         departments=departments,
         succeeded_departments=succeeded_departments,
         failed_departments=failed_departments,
+        used_fallback_departments=used_fallback,
+        department_course_counts=dept_course_counts,
     )

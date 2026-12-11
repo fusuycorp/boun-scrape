@@ -1254,3 +1254,126 @@ class TestScrapeScheduler:
         await scheduler.aclose()
         await client.aclose()
 
+    @pytest.mark.asyncio
+    async def test_resolve_target_term_targets_active_in_session_term_not_future_stub(
+        self, tmp_path: Path
+    ) -> None:
+        from datetime import date
+
+        from boun_scrape.domain.models import Course, CourseSlot
+        from boun_scrape.scheduler.runner import select_active_term
+
+        terms = ["2026/2027-3", "2026/2027-2", "2026/2027-1", "2025/2026-3"]
+        # In-session Fall 2026/2027-1 -> selects 2026/2027-1 instead of future stub 2026/2027-3
+        assert select_active_term(terms, today=date(2026, 12, 11)) == "2026/2027-1"
+        # Inter-semester finals break (2026-12-12) when 2026/2027-2 has no slots yet -> stays on scheduled 2026/2027-1
+        assert (
+            select_active_term(terms, today=date(2026, 12, 12), scheduled_terms={"2026/2027-1"})
+            == "2026/2027-1"
+        )
+        # Once 2026/2027-2 has scheduled offerings during pre-registration -> rolls to 2026/2027-2
+        assert (
+            select_active_term(
+                terms,
+                today=date(2027, 1, 10),
+                scheduled_terms={"2026/2027-1", "2026/2027-2"},
+            )
+            == "2026/2027-2"
+        )
+        # In-session Spring 2026/2027-2 -> selects 2026/2027-2 (not 2026/2027-3)
+        assert select_active_term(terms, today=date(2027, 2, 1)) == "2026/2027-2"
+
+        # Integration check via _resolve_target_term with DB scheduled offerings
+        db_mgr = DatabaseManager(str(tmp_path / "active_term.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+        repo.save_courses_and_slots(
+            term="2026/2027-1",
+            courses=[
+                Course(
+                    term="2026/2027-1",
+                    department="CMPE",
+                    course_code="CMPE 150",
+                    section="01",
+                    course_name="INTRO",
+                    slots=[CourseSlot(day="M", hour="5", room="NH 401")],
+                )
+            ],
+            is_active=True,
+        )
+        client = BounScraperClient(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200))),
+            min_jitter=0,
+            max_jitter=0,
+        )
+        scheduler = ScrapeScheduler(
+            repository=repo,
+            client=client,
+            export_dir=tmp_path / "exports",
+            enable_catalog_crawl=False,
+        )
+        with (
+            patch(
+                "boun_scrape.scheduler.runner.fetch_semester_page",
+                new=AsyncMock(return_value=({"__VIEWSTATE": "vs"}, terms)),
+            ),
+            patch(
+                "boun_scrape.scheduler.runner.select_active_term",
+                wraps=lambda t, **kw: select_active_term(t, today=date(2026, 12, 11), **kw),
+            ),
+        ):
+            resolved, vs = await scheduler._resolve_target_term(None)
+            assert resolved == "2026/2027-1"
+            assert vs == {"__VIEWSTATE": "vs"}
+        await scheduler.aclose()
+        await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_fallback_scrape_does_not_poison_term_department_cache(
+        self, tmp_path: Path, schedule_html: str
+    ) -> None:
+        """Fallback heuristic scrape persists only active depts as 'fallback' without poisoning live_only cache."""
+        db_mgr = DatabaseManager(str(tmp_path / "fallback_no_poison.db"))
+        db_mgr.init_db()
+        repo = CourseRepository(db_mgr)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            path = request.url.path
+            if "schedule.aspx" in path:
+                return httpx.Response(
+                    200,
+                    content="<html><body>You could not pass the reCAPTCHA check</body></html>".encode(
+                        "windows-1254"
+                    ),
+                )
+            if "sch.asp" in path:
+                if "kisaadi=CMPE" in str(request.url):
+                    return httpx.Response(200, content=schedule_html.encode("windows-1254"))
+                return httpx.Response(200, content=b"<html><body>No courses</body></html>")
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url=BASE_URL
+        ) as scraper_http:
+            client = BounScraperClient(http_client=scraper_http, min_jitter=0, max_jitter=0)
+            scheduler = ScrapeScheduler(
+                client=client,
+                repository=repo,
+                export_dir=tmp_path / "exports",
+                enable_catalog_crawl=False,
+            )
+            summary = await scheduler.execute_scrape_cycle(
+                term="2026/2027-3",
+                target_departments=["CMPE", "MATH"],
+                export=False,
+                dispatch_webhooks=False,
+                crawl_catalog=False,
+            )
+            assert summary.status == RunStatus.COMPLETED
+            # Only CMPE returned courses; 0-course fallback MATH must not pollute departments table
+            stored_depts = repo.get_departments("2026/2027-3")
+            assert [d.code for d in stored_depts] == ["CMPE"]
+            # And live_only cache remains empty so future fallback runs won't skip other depts
+            assert repo.get_departments("2026/2027-3", live_only=True) == []
+            await scheduler.aclose()
+

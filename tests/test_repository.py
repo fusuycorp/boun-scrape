@@ -45,15 +45,29 @@ class TestRepository:
         assert repo.get_departments_last_cached_at("2024/2025-1") is not None
         assert repo.get_departments_last_cached_at() is not None
 
-        # Idempotent upsert
-        updated_depts = [
-            Department(code="CMPE", name="DEPT OF COMPUTER ENGINEERING", bolum="CMPE_NEW"),
+        # Idempotent upsert on identical (code, term, url_bolum) updates name in place
+        updated_same_bolum = [
+            Department(code="CMPE", name="DEPT OF COMPUTER ENGINEERING", bolum="COMPUTER ENGINEERING"),
         ]
-        repo.save_departments("2024/2025-1", updated_depts)
+        repo.save_departments("2024/2025-1", updated_same_bolum)
         saved_after = repo.get_departments("2024/2025-1")
         assert len(saved_after) == 2
         cmpe = next(d for d in saved_after if d.code == "CMPE")
         assert cmpe.name == "DEPT OF COMPUTER ENGINEERING"
+
+        # Distinct url_bolum under the same code/term (multi-bolum kisaadi) coexists without overwriting
+        repo.save_departments(
+            "2024/2025-1",
+            [
+                Department(code="LL", name="WESTERN LANGUAGES & LITERATURES", bolum="WESTERN LANGUAGES & LITERATURES"),
+                Department(code="LL", name="ENGLISH LITERATURE", bolum="ENGLISH LITERATURE"),
+            ],
+        )
+        ll_rows = [d for d in repo.get_departments("2024/2025-1") if d.code == "LL"]
+        assert {d.bolum for d in ll_rows} == {
+            "WESTERN LANGUAGES & LITERATURES",
+            "ENGLISH LITERATURE",
+        }
 
     def test_save_courses_and_get_courses_with_filters(
         self, repo: CourseRepository
@@ -1406,3 +1420,125 @@ class TestRepository:
         assert repo.get_syllabus_by_url("https://example.edu/orphan.pdf") is None
         remaining_runs = {r.run_id for r in repo.get_scrape_runs(limit=10)}
         assert remaining_runs == {"run-old-running", "run-recent-done"}
+
+    def test_departments_pk_migration_and_known_departments_multi_bolum(
+        self, tmp_path: Path
+    ) -> None:
+        """Legacy PRIMARY KEY(code, term) migrates idempotently to (code, term, url_bolum) without data loss."""
+        db_path = str(tmp_path / "legacy_dept_pk.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            """
+            CREATE TABLE departments (
+                code TEXT NOT NULL,
+                name TEXT NOT NULL,
+                term TEXT NOT NULL,
+                url_bolum TEXT,
+                cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                last_scraped_at TIMESTAMP,
+                course_count INTEGER DEFAULT 0,
+                last_status TEXT DEFAULT 'PENDING',
+                last_error TEXT,
+                PRIMARY KEY(code, term)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO departments (code, name, term, url_bolum, course_count, last_status)
+            VALUES ('LL', 'WESTERN LANGUAGES & LITERATURES', '2025/2026-2', 'WESTERN LANGUAGES & LITERATURES', 39, 'COMPLETED')
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        db = DatabaseManager(db_path)
+        db.init_db()
+        db.init_db()  # Idempotent second run
+
+        repo = CourseRepository(db)
+        repo.save_departments(
+            "2025/2026-2",
+            [Department(code="LL", name="ENGLISH LITERATURE", bolum="ENGLISH LITERATURE")],
+        )
+        depts = repo.get_departments("2025/2026-2")
+        assert {(d.code, d.bolum) for d in depts} == {
+            ("LL", "WESTERN LANGUAGES & LITERATURES"),
+            ("LL", "ENGLISH LITERATURE"),
+        }
+
+        # get_known_departments preserves all distinct (code, url_bolum) pairs across terms
+        repo.save_departments(
+            "2026/2027-1",
+            [
+                Department(code="BIS", name="BUSINESS INFORMATION SYSTEMS", bolum="BUSINESS INFORMATION SYSTEMS"),
+                Department(
+                    code="BIS",
+                    name="BUSINESS INFORMATION SYSTEMS (WITH THESIS)",
+                    bolum="BUSINESS INFORMATION SYSTEMS (WITH THESIS)",
+                ),
+            ],
+        )
+        known = repo.get_known_departments()
+        known_pairs = {(d.code, d.bolum) for d in known}
+        assert ("LL", "WESTERN LANGUAGES & LITERATURES") in known_pairs
+        assert ("LL", "ENGLISH LITERATURE") in known_pairs
+        assert ("BIS", "BUSINESS INFORMATION SYSTEMS") in known_pairs
+        assert ("BIS", "BUSINESS INFORMATION SYSTEMS (WITH THESIS)") in known_pairs
+
+    def test_multi_bolum_courses_persist_together_and_fallback_does_not_poison_live_cache(
+        self, repo: CourseRepository
+    ) -> None:
+        term = "2026/2027-1"
+        ll_depts = [
+            Department(code="LL", name="WESTERN LANGUAGES & LITERATURES", bolum="WESTERN LANGUAGES & LITERATURES"),
+            Department(code="LL", name="ENGLISH LITERATURE", bolum="ENGLISH LITERATURE"),
+        ]
+        # Fallback departments never poison live_only cache queries
+        repo.save_departments(term, ll_depts, discovery_source="fallback")
+        assert len(repo.get_departments(term)) == 2
+        assert repo.get_departments(term, live_only=True) == []
+
+        c_west = Course(
+            term=term,
+            department="LL",
+            course_code="GER 202",
+            section="01",
+            course_name="INTERMEDIATE GERMAN II",
+        )
+        c_eng = Course(
+            term=term,
+            department="LL",
+            course_code="EL 301",
+            section="01",
+            course_name="SHAKESPEARE",
+        )
+        persisted = repo.save_courses_and_slots(
+            term=term,
+            courses=[c_west, c_eng],
+            scraped_departments=["LL"],
+            is_active=True,
+        )
+        assert persisted == 2
+        stored = repo.get_courses_by_term(term)
+        assert {(c.course_code, c.section) for c in stored} == {("GER 202", "01"), ("EL 301", "01")}
+
+        # Live discovery upgrades/replaces stale fallback rows cleanly
+        repo.persist_scrape_cycle(
+            term=term,
+            departments=[ll_depts[0]],
+            failed_statuses=[],
+            courses=[c_west],
+            scraped_departments=["LL"],
+            syllabi=[],
+            catalog_descriptions=[],
+            deltas=[],
+            run_id="r-live-upgrade",
+            discovery_source="live",
+            replace_fallback=True,
+        )
+        live_depts = repo.get_departments(term, live_only=True)
+        assert [(d.code, d.bolum) for d in live_depts] == [("LL", "WESTERN LANGUAGES & LITERATURES")]
+        assert [(d.code, d.bolum) for d in repo.get_departments(term)] == [
+            ("LL", "WESTERN LANGUAGES & LITERATURES")
+        ]

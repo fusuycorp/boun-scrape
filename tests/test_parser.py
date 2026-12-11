@@ -773,3 +773,67 @@ class TestMis251AndSessionTypeRegressions:
         assert "distributed protocols" in by_code["CMPE48A"][2]
         assert by_code["HIST49S"][0] == "HIST 49S"
         assert "Archival methodology" in by_code["HIST49S"][2]
+
+    def test_desc_url_bare_section_entity_never_corrupts_to_section_sign(self) -> None:
+        html = """
+        <table>
+            <tr class="schtitle">
+                <td>Code.Sec</td><td>Desc.</td><td>Name</td><td>Cr.</td><td>Ects</td>
+                <td>Info</td><td>Instr.</td><td>Days</td><td>Hours</td><td>Rooms</td>
+            </tr>
+            <tr class="schtd">
+                <td>CMPE150.01</td>
+                <td><a href="#" onclick='javascript:window.open("/scripts/schedule/coursedescription.asp?course=CMPE150&section=01&term=2026/2027-1","schwin","width=820")'>Desc.</a></td>
+                <td>INTRO TO COMPUTING</td><td>3</td><td>5</td>
+                <td>Info</td><td>PROF A</td><td>M</td><td>5</td><td>NH 401</td>
+            </tr>
+            <tr class="schtd2">
+                <td>CMPE150.02</td>
+                <td><a href="#" onclick='javascript:window.open("/scripts/schedule/coursedescription.asp?course=CMPE150\u00a7ion=02&term=2026/2027-1","schwin","width=820")'>Desc.</a></td>
+                <td>INTRO TO COMPUTING</td><td>3</td><td>5</td>
+                <td>Info</td><td>PROF B</td><td>T</td><td>6</td><td>NH 402</td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, "2026/2027-1", "CMPE")
+        assert len(courses) == 2
+        assert courses[0].desc_url == "/scripts/schedule/coursedescription.asp?course=CMPE150&section=01&term=2026/2027-1"
+        assert courses[1].desc_url == "/scripts/schedule/coursedescription.asp?course=CMPE150&section=02&term=2026/2027-1"
+        assert "§" not in courses[0].desc_url and "§" not in courses[1].desc_url
+
+    def test_parse_schedules_phys585_leading_pipe_and_ger202_monotonic_hours(self) -> None:
+        html = """
+        <table>
+            <tr class="schtitle">
+                <td>Code.Sec</td><td>Desc.</td><td>Name</td><td>Cr.</td><td>Ects</td>
+                <td>Info</td><td>Instr.</td><td>Days</td><td>Hours</td><td>Rooms</td>
+            </tr>
+            <tr class="schtd">
+                <td>PHYS585.01</td><td></td><td>QFT I</td><td>4</td><td>10</td>
+                <td>Info</td><td>CAN KOZÇAZ</td><td>MMTT</td><td>10111011</td>
+                <td> <span style="color:red">|</span> <span>N/A</span> <span style="color:red">|</span> <span>KB SHANNON-232</span> <span style="color:red">|</span> <span>KB SHANNON-232</span>&nbsp;</td>
+            </tr>
+            <tr class="schtd2">
+                <td>GER 202.01</td><td></td><td>GERMAN II</td><td>4</td><td>6</td>
+                <td>Info</td><td>PROF G</td><td>MMMTTT</td><td>1211134</td>
+                <td>TB 101 | TB 101 | TB 102 | TB 103 | TB 103 | TB 103</td>
+            </tr>
+        </table>
+        """
+        courses = parse_schedules_from_html(html, "2026/2027-1", "PHYS")
+        phys = courses[0]
+        assert [(s.day, s.hour, s.room) for s in phys.slots] == [
+            ("M", "10", ""),
+            ("M", "11", "N/A"),
+            ("T", "10", "KB SHANNON-232"),
+            ("T", "11", "KB SHANNON-232"),
+        ]
+        ger = courses[1]
+        assert [(s.day, s.hour) for s in ger.slots] == [
+            ("M", "1"),
+            ("M", "2"),
+            ("M", "11"),
+            ("T", "1"),
+            ("T", "3"),
+            ("T", "4"),
+        ]

@@ -6,6 +6,7 @@ import io
 import ipaddress
 import json
 import logging
+import re
 import socket
 import urllib.parse
 from collections.abc import Awaitable, Callable
@@ -26,6 +27,7 @@ from boun_scrape.scraper.client import (
 )
 from boun_scrape.scraper.parser import (
     normalize_course_code,
+    normalize_desc_url,
     parse_catalog_descriptions,
     parse_catalog_index,
     parse_course_description_page,
@@ -253,18 +255,23 @@ async def _fetch_desc_pages(
     failed_desc_urls: set[str] = set()
 
     async def _fetch_one(abs_desc_url: str) -> None:
+        fetch_url = normalize_desc_url(abs_desc_url)
         async with sem:
             try:
-                resp = await client.get(abs_desc_url)
+                resp = await client.get(fetch_url)
                 desc_link, syl_link = parse_course_description_page(resp.text)
                 if syl_link:
-                    syl_link = urllib.parse.urljoin(abs_desc_url, syl_link.strip())
+                    syl_link = urllib.parse.urljoin(fetch_url, syl_link.strip())
                 desc_results[abs_desc_url] = (desc_link, syl_link)
+                if fetch_url != abs_desc_url:
+                    desc_results[fetch_url] = (desc_link, syl_link)
             except (asyncio.CancelledError, RecaptchaBlockedError, SessionExpiredError):
                 raise
             except (httpx.HTTPError, BounError) as exc:
-                logger.warning("Failed fetching desc page %s: %s", abs_desc_url, exc)
+                logger.warning("Failed fetching desc page %s: %s", fetch_url, exc)
                 failed_desc_urls.add(abs_desc_url)
+                if fetch_url != abs_desc_url:
+                    failed_desc_urls.add(fetch_url)
 
     await _gather_tasks_with_cleanup([_fetch_one(u) for u in unique_desc_urls])
     return desc_results, failed_desc_urls
@@ -283,7 +290,7 @@ def _apply_desc_links_to_courses(
     for course in courses:
         if not course.desc_url:
             continue
-        abs_desc = _resolve_url(client_base_url, course.desc_url)
+        abs_desc = normalize_desc_url(_resolve_url(client_base_url, normalize_desc_url(course.desc_url)))
         course.desc_url = abs_desc
         if abs_desc in failed_desc_urls:
             prev = prev_by_key.get((course.department, course.course_code, course.section))
@@ -594,7 +601,7 @@ def _partition_fresh_desc_courses(
     for course in courses:
         if not course.desc_url:
             continue
-        abs_desc = _resolve_url(client_base_url, course.desc_url)
+        abs_desc = normalize_desc_url(_resolve_url(client_base_url, normalize_desc_url(course.desc_url)))
         key = (course.department, course.course_code, course.section)
         prev = prev_by_key.get(key)
         prev_syl = cached_syllabi.get(prev.syllabus_url) if (prev and prev.syllabus_url) else None
@@ -710,6 +717,54 @@ def _collect_dept_pages(
     return dept_pages
 
 
+_TR_DIACRITIC_RE = re.compile(r"[çğıİöşüÇĞÖŞÜ]")
+_WORD_RE = re.compile(r"[a-zA-ZçğıİöşüÇĞÖŞÜ]+")
+_TR_CATALOG_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "ve", "ile", "bir", "bu", "ders", "dersi", "dersin", "dersinde", "dersinin",
+        "için", "icin", "olan", "olarak", "üzerine", "uzerine", "hakkında", "hakkinda",
+        "temel", "kavramlar", "kavramları", "yöntemler", "yontemler", "uygulamaları",
+        "uygulamalari", "analizi", "giriş", "giris", "konuları", "konulari", "kapsar",
+        "incelenir", "öğretilir", "ogretilir", "amaçlanır", "amaclanir", "kuramı", "kurami",
+        "tarihi", "türk", "turk", "türkiye", "turkiye", "akts", "genel", "kimya", "fizik",
+        "matematik", "bilgisayar", "programlama", "mühendislik", "muhendislik", "yapıları",
+        "yapilari", "sistemleri", "yönetimi", "yonetimi", "ekonomi", "tarih", "edebiyat",
+    }
+)
+_EN_CATALOG_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "of", "and", "in", "to", "a", "an", "for", "with", "on", "is", "are",
+        "this", "course", "introduction", "general", "students", "topics", "include",
+        "including", "focuses", "covers", "concepts", "methods", "analysis", "theory",
+        "design", "systems", "principles", "applications", "management", "data", "from",
+        "by", "that", "as", "its", "their", "will", "be", "through", "between", "such",
+        "basic", "advanced", "modern", "problems", "models", "techniques", "emphasis",
+        "prerequisites", "prerequisite", "structure", "science", "engineering", "chemistry",
+        "physics", "mathematics", "history", "literature", "economics", "psychology",
+        "computation", "computing", "programming", "algorithms", "networks", "information",
+        "technology", "infrastructures", "laboratory", "seminar", "special", "studies",
+        "language", "research", "project", "software", "hardware", "statistical", "probability",
+    }
+)
+
+
+def _looks_like_english_catalog_text(text: str) -> bool:
+    """Return True when catalog text is clearly English rather than Turkish."""
+    if not text:
+        return False
+    tr_diacritics = len(_TR_DIACRITIC_RE.findall(text))
+    words = _WORD_RE.findall(text.lower())
+    if not words:
+        return False
+    tr_hits = sum(1 for w in words if w in _TR_CATALOG_STOPWORDS)
+    en_hits = sum(1 for w in words if w in _EN_CATALOG_STOPWORDS)
+    if tr_hits > 0:
+        return False
+    if tr_diacritics == 0:
+        return en_hits >= 2
+    return en_hits >= 5 and en_hits >= tr_diacritics * 3
+
+
 def _merge_catalog_htmls(
     dept_pages: list[tuple[str, str]],
     dept_htmls: list[str | None],
@@ -735,9 +790,14 @@ def _merge_catalog_htmls(
                 bucket["display_code"] = display_code
             if not bucket["title"] and title:
                 bucket["title"] = title
-            if full_text and not bucket[f"{lang}_text"]:
-                bucket[f"{lang}_text"] = full_text
-                bucket[f"{lang}_url"] = dept_url
+            effective_lang = (
+                "en"
+                if lang == "tr" and _looks_like_english_catalog_text(full_text)
+                else lang
+            )
+            if full_text and not bucket[f"{effective_lang}_text"]:
+                bucket[f"{effective_lang}_text"] = full_text
+                bucket[f"{effective_lang}_url"] = dept_url
     return merged
 
 
@@ -754,10 +814,21 @@ def _build_catalog_descriptions(
     result: dict[str, CatalogDescription] = dict(existing)
     for norm_code, bucket in merged.items():
         prior = existing.get(norm_code)
-        en_text = bucket["en_text"] or (prior.en_text if prior else "")
-        tr_text = bucket["tr_text"] or (prior.tr_text if prior else "")
-        en_url = bucket["en_url"] or (prior.en_url if prior else "")
-        tr_url = bucket["tr_url"] or (prior.tr_url if prior else "")
+        prior_en_text = prior.en_text if prior else ""
+        prior_en_url = prior.en_url if prior else ""
+        prior_tr_text = prior.tr_text if prior else ""
+        prior_tr_url = prior.tr_url if prior else ""
+        if prior_tr_text and _looks_like_english_catalog_text(prior_tr_text):
+            if not prior_en_text:
+                prior_en_text = prior_tr_text
+                prior_en_url = prior_en_url or prior_tr_url
+            prior_tr_text = ""
+            prior_tr_url = ""
+
+        en_text = bucket["en_text"] or prior_en_text
+        tr_text = bucket["tr_text"] or prior_tr_text
+        en_url = bucket["en_url"] or prior_en_url
+        tr_url = bucket["tr_url"] or prior_tr_url
         canonical = en_text or tr_text
         content_hash = _compute_catalog_hash(en_text, tr_text)
         result[norm_code] = CatalogDescription(
