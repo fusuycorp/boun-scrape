@@ -3,7 +3,7 @@ name = "boun-scrape"
 version = "0.2.0"
 description = "High-performance automated scraper, change detector, and feed provider for Boğaziçi University registration data."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "beautifulsoup4>=4.12.3",
     "fastapi>=0.115.0",
